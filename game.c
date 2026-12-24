@@ -1,30 +1,37 @@
 /*
- * Skipass Madness After Christmas -- an original PRG32 downhill skiing game
- * set on real-inspired pistes of the Roccaraso / Alto Sangro ski area
- * (Abruzzo, Italy).
+ * Skipass Madness After Christmas -- an original PRG32 downhill game for
+ * skis, snowboard and snow bob, set on real-inspired pistes of the
+ * Roccaraso / Alto Sangro ski area (Abruzzo, Italy).
  *
  * Portable, freestanding, integer-only RV32IMAC C for the 128 KiB cartridge
- * profile. No heap, no floating point, no initialized pointers.
+ * profile and PRG32 ABI 1.20. No heap, no floating point, no initialized
+ * pointers.
  *
- * View: a third-person "drone follow" camera behind and above the skier. The
+ * View: a third-person "drone follow" camera behind and above the rider. The
  * slope is rendered as course-aligned depth slices (a 2.5D voxel-style
  * terrain): every slice is projected with the real altitude profile, so
  * convex crests hide what lies beyond, steep pitches drop away and reveal the
  * valley, and flats rise toward the horizon. The camera pitches with the
- * slope and yaws partly with the skier's heading.
+ * slope and yaws partly with the direction of travel.
  *
- * Physics: SI-inspired fixed point (cm, cm/s, Q12 trigonometry). Gravity
- * along the heading g*sin(slope)*cos(heading), Coulomb snow friction
- * mu*g*cos(slope) (groomed, ice, powder, moguls, snowplough, skidding),
- * aerodynamic drag k*v^2 (upright, tuck), carving radius limits on the turn
- * rate, ballistic flight off kickers and crests, and landing impacts.
+ * Physics: one rigid-body model for the three vehicles, in SI-inspired fixed
+ * point (cm, cm/s, cm/s^2, Q12 trigonometry); docs/physics.md derives it.
+ * The velocity is a vector in the plane of the snow and the vehicle has a
+ * heading of its own. Gravity g*sin(slope) pulls down the piste; the edges
+ * (or the bob's runners) push sideways as hard as they must to hold the
+ * heading, up to grip*N, and past that the vehicle skids. N, the load on the
+ * snow, is g*cos(slope) plus v^2 times the curvature of the profile, so dips
+ * press and crests lift; at N = 0 the vehicle is airborne on a ballistic
+ * arc. Coulomb friction mu*N and air drag rho*CdA*v^2/2 per kilogram differ
+ * by vehicle, posture, snow and weather.
  *
- * Colour model (identical on QEMU RGB565 and the ESP32-C6 indexed panel):
+ * Colour model (identical on QEMU RGB565 and the indexed panels):
  *  - sprites and text8 use exact 6x6x6 cube colours (palette 16..231);
- *  - backgrounds use custom palette slots 8..15 and 232..255.
+ *  - backgrounds use custom palette slots 8..15 and 232..255, relit for each
+ *    weather condition.
  *
  * Audio policy: stereo SID-like tracker music only on title/attract,
- * winning and game-over screens. Skiing uses procedural stereo effects only.
+ * winning and game-over screens. Riding uses procedural stereo effects only.
  */
 #include "prg32.h"
 #include <stdint.h>
@@ -33,12 +40,10 @@
 
 #define W 320
 #define H 200
-#define ROOM "skipass-madness-roccaraso-v2"
+#define ROOM "skipass-madness-roccaraso-v3"
 #define DT 33                 /* simulation step, ms */
 #define G 981                 /* gravity, cm/s^2 */
 #define FOCAL 160
-#define CAM_H 380             /* camera height above the snow, cm */
-#define CAM_BACK 820          /* camera distance behind the skier, cm */
 #define Y0 82                 /* vanishing line of a flat slope */
 #define STEP 1000             /* course sample spacing, cm (10 m) */
 #define MAXS (PISTE_MAXN + RUNOUT + 2)   /* course samples incl. run-out */
@@ -75,11 +80,23 @@ static int isin(int a) {
   if (a < 0) { a = -a; s = -1; }
   if (a > 1440) a = 2880 - a;
   int d = a >> 4, f = a & 15;
-  int v = SIN_T[d] + (d < 90 ? ((SIN_T[d + 1] - SIN_T[d]) * f >> 4) : 0);
+  int v = SIN_T[d] + (d < 90 ? (((SIN_T[d + 1] - SIN_T[d]) * f + 8) >> 4) : 0);
   return s * v;
 }
 static int icos(int a) { return isin(a + 1440); }
 static int isqrt(uint32_t v) { uint32_t r = 0, b = 1u << 30; while (b > v) b >>= 2; while (b) { if (v >= r + b) { v -= r + b; r = (r >> 1) + b; } else r >>= 1; b >>= 2; } return (int)r; }
+
+static int32_t mq(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 12); }   /* Q12 product */
+/* Angle of the vector (y, x) in degrees * 16, by bisection on the sine table. */
+static int iatan2(int y, int x) {
+  int hyp = isqrt((uint32_t)(x * x + y * y));
+  if (!hyp) return 0;
+  int sn = absi(y) * 4096 / hyp, lo = 0, hi = 1440;
+  while (hi - lo > 1) { int m = (lo + hi) / 2; if (isin(m) <= sn) lo = m; else hi = m; }
+  if (x < 0) lo = 2880 - lo;
+  return y < 0 ? -lo : lo;
+}
+static int wrap180(int a) { while (a > 2880) a -= 5760; while (a < -2880) a += 5760; return a; }
 
 /* ---------------------------------------------------------------- colours */
 #define CI(r, g, b) ((uint8_t)(16 + 36 * (r) + 6 * (g) + (b)))
@@ -104,7 +121,24 @@ enum {
 #define CYAN CI(2, 5, 5)
 static const uint8_t DIFF_COL[3] = {CI(0, 1, 5), CI(5, 0, 0), CI(0, 0, 0)};
 
-static void make_palette(void) {
+/* Snow and weather. Each condition relights the background palette and changes
+ * the snow: friction (added to mu, Q12), edge grip (Q12) and sight (cm). */
+enum { C_CLEAR, C_SNOW, C_ICE, C_SUNSET, C_NIGHT, NCOND };
+static const char CNAME[NCOND][14] = {"CLEAR DAY", "SNOWFALL", "FROZEN DAWN", "SUNSET SLUSH", "NIGHT SKIING"};
+static const char CTEMP[NCOND][5] = {"-4 C", "-2 C", "-14C", "+1 C", "-9 C"};
+static const int16_t COND_MU[NCOND] = {0, 70, -60, 45, -16};
+static const int16_t COND_GRIP[NCOND] = {4096, 3850, 3150, 3800, 3950};
+static const int32_t COND_VIEW[NCOND] = {40000, 19000, 40000, 40000, 24000};
+static void make_palette(int cond) {
+  /* red, green, blue gain (256 = 1) and offset */
+  static const int16_t light[NCOND][6] = {{256, 256, 256, 0, 0, 0}, {150, 150, 146, 92, 98, 106}, {226, 222, 246, 24, 14, 14},
+                                          {262, 214, 176, 6, 2, 14}, {92, 104, 150, 0, 4, 20}};
+  static const uint8_t sky[NCOND - 1][4][3] = {
+    {{150, 160, 174}, {168, 176, 188}, {186, 192, 202}, {206, 210, 218}},
+    {{64, 84, 158}, {128, 126, 188}, {212, 158, 186}, {252, 206, 178}},
+    {{52, 58, 128}, {138, 82, 138}, {226, 118, 96}, {254, 186, 104}},
+    {{4, 6, 24}, {8, 14, 42}, {14, 24, 62}, {28, 42, 88}},
+  };
   static const uint8_t pal[][4] = {
     {P_SKY0, 38, 92, 178}, {P_SKY1, 70, 132, 206}, {P_SKY2, 122, 172, 228}, {P_SKY3, 186, 214, 242},
     {P_FAR, 104, 126, 168}, {P_FARSNOW, 226, 236, 250}, {P_MID, 44, 74, 96}, {P_MIDSNOW, 182, 204, 226},
@@ -115,7 +149,15 @@ static void make_palette(void) {
     {P_SHADOW, 150, 170, 202}, {P_ICE, 168, 214, 242}, {P_WOOD, 122, 72, 40}, {P_ROOF, 84, 46, 30},
     {P_MOGUL, 196, 212, 238}, {P_STEEL, 86, 92, 108}, {P_LIGHT, 255, 228, 120}, {P_CAT, 212, 38, 38},
   };
-  for (unsigned i = 0; i < sizeof pal / sizeof pal[0]; i++) prg32_palette_set(pal[i][0], rgb(pal[i][1], pal[i][2], pal[i][3]));
+  for (unsigned i = 0; i < sizeof pal / sizeof pal[0]; i++) {
+    int c[3];
+    for (int k = 0; k < 3; k++) {
+      c[k] = clampi(pal[i][1 + k] * light[cond][k] / 256 + light[cond][3 + k], 0, 255);
+      if (cond && i < 4) c[k] = sky[cond - 1][i][k];
+      if (pal[i][0] == P_LIGHT) c[k] = pal[i][1 + k];      /* lit windows and lamps stay bright */
+    }
+    prg32_palette_set(pal[i][0], rgb(c[0], c[1], c[2]));
+  }
 }
 
 static int clip_y = H;   /* rows >= clip_y are hidden (terrain occlusion) */
@@ -197,8 +239,36 @@ static void big_c(int y, const char *s, int sc, uint8_t col, uint8_t shadow) { b
  * map's turns, pitches, gullies, forest and lift crossings, back-projected
  * from the map's perspective to metres. See pistes.h. */
 #include "pistes.h"
-/* Skipass validity per piste in seconds (about 1.35x an expert autopilot). */
-static const uint16_t LIMIT_S[NPISTE] = {100, 270, 210, 110, 140, 165};
+/* ---------------------------------------------------------- the vehicles */
+enum { V_SKI, V_BOARD, V_BOB, NVEH };
+static const char VNAME[NVEH][10] = {"SKI", "SNOWBOARD", "BOB"};
+static const uint8_t VBASE[NVEH] = {SPR_STRAIGHT, SPR_BRD_STRAIGHT, SPR_BOB_STRAIGHT};
+/* Air drag: a = v^2 / k with k = 2m / (rho CdA); rho = 1.07 kg/m^3 at 1700 m
+ * and -4 C. Mass in kg, CdA in dm^2; v in cm/s and a in cm/s^2. */
+#define DRAG_K(kg, cda_dm2) ((kg) * 1000000 / (54 * (cda_dm2)))
+static const int32_t DRAG[NVEH][3] = {   /* upright, tucked, braking */
+  {DRAG_K(80, 55), DRAG_K(80, 23), DRAG_K(80, 65)},        /* skier with equipment */
+  {DRAG_K(78, 58), DRAG_K(78, 36), DRAG_K(78, 70)},        /* snowboarder, side on */
+  {DRAG_K(130, 50), DRAG_K(130, 36), DRAG_K(130, 55)},     /* two-up bob: adult, child, hull */
+};
+/* Snow friction mu (Q12) on groomed snow, powder, ice, moguls. */
+static const int16_t MU[NVEH][4] = {{184, 660, 82, 430}, {205, 390, 98, 470}, {225, 860, 70, 640}};
+/* Largest sideways push the edges or runners hold, as a fraction of the load (Q12). */
+static const int16_t GRIP[NVEH][4] = {{4700, 3300, 1650, 3300}, {3900, 3700, 1150, 2700}, {2350, 1900, 700, 1700}};
+static const int16_t SLIDE[NVEH] = {2150, 2250, 2700};     /* share of it left once skidding (Q12) */
+static const int16_t BRAKE[NVEH] = {1150, 1500, 1250};     /* snowplough, board across, brake levers (Q12) */
+static const int16_t RMIN[NVEH] = {900, 700, 750};         /* tightest arc, cm */
+static const int16_t PIVOT[NVEH] = {105 * 16, 84 * 16, 60 * 16};   /* fastest steering, deg16/s */
+static const int16_t ROLL[NVEH] = {520, 300, 240};         /* edge change: turn-rate slew per step */
+static const int16_t SPIN[NVEH] = {250 * 16, 330 * 16, 30 * 16};   /* rotation in the air, deg16/s */
+/* A push does work E: v' = sqrt(v^2 + 2E/m), up to the speed legs or poles follow. */
+static const int32_t PUSH_E[NVEH] = {42000, 26000, 36000}; /* 2E/m, cm^2/s^2: 168 J, 101 J, 234 J */
+static const int16_t PUSH_V[NVEH] = {850, 420, 480};       /* cm/s */
+static const int16_t LAND_HARD[NVEH] = {560, 540, 420}, LAND_CRASH[NVEH] = {1050, 1000, 820};   /* cm/s into the snow */
+static const int16_t CAM_HT[NVEH] = {380, 380, 320}, CAM_BK[NVEH] = {820, 820, 780};            /* camera, cm */
+
+/* Skipass validity in seconds (about 1.35x an expert autopilot). */
+static const uint16_t LIMIT_S[NPISTE][NVEH] = {{95, 105, 115}, {250, 290, 280}, {205, 245, 245}, {105, 118, 113}, {145, 170, 170}, {175, 200, 215}};
 #define PISTE_CASE(i, P) case i: *drop = P##_DROP[k]; *bend = P##_BEND[k]; *hw = P##_HW[k]; *env = P##_ENV[k]; break;
 static void piste_row(int c, int k, int *drop, int *bend, int *hw, int *env) {
   switch (c) {
@@ -223,6 +293,8 @@ static int16_t c_phi[MAXS], c_sin[MAXS], c_cos[MAXS], c_hw[MAXS];
 static uint8_t c_env[MAXS];   /* forest density and gully walls per side, see pistes.h */
 /* Gully walls: level 1 bank, 2 gully side, 3 canyon wall (height, horizontal run, cm). */
 static const int16_t WALL_H[4] = {0, 400, 900, 1600}, WALL_RUN[4] = {0, 500, 900, 1100};
+/* Q12 cosine of the wall's bank angle and sin*cos (gravity's pull back to the bed, seen in plan). */
+static const int16_t WALL_CS[4] = {4096, 3198, 2896, 2320}, WALL_SC[4] = {0, 1998, 2048, 1912};
 #define WALL_FOOT 150             /* flat snow between the piste edge and the wall foot */
 static int env_at(int32_t s) { int k = (int)(s / STEP); return c_env[k < 0 ? 0 : (k >= MAXS ? MAXS - 1 : k)]; }
 static int forest_of(int env, int side) { return (env >> (side > 0 ? 2 : 0)) & 3; }
@@ -289,19 +361,37 @@ static void build_course(int c) {
 
 /* ------------------------------------------------------------- game state */
 enum { TITLE, ATTRACT, COUNT, PLAY, CRASH, WIN, OVER };
-enum { OB_TOURIST, OB_KID, OB_BOARDER, OB_CAT, OB_CANNON, OB_MOGULS, OB_ICE, OB_KICKER, OB_CHECK, OB_LIFT, OB_HUT, OB_START, OB_FINISH };
+enum { OB_TOURIST, OB_KID, OB_RIDER, OB_SLED, OB_BOARDER, OB_CAT, OB_CANNON, OB_MOGULS, OB_ICE, OB_KICKER, OB_CHECK, OB_LIFT, OB_HUT, OB_START, OB_FINISH };
+#define MOVING(t) ((t) <= OB_SLED)
 typedef struct { int32_t s; int16_t x, base, amp, w, v; uint16_t phase, rate; uint8_t type, pal, done, name; } obj_t;
 typedef struct {
-  int32_t s, x, alt;          /* along-course cm, lateral cm, skier altitude cm */
+  int32_t s, x, alt;          /* along-course cm, lateral cm, altitude cm */
   int32_t sa, xa;             /* sub-cm accumulators */
+  int32_t vs, vx;             /* velocity down and across the piste, cm/s * 256 */
   int v, vy, h, w;            /* speed cm/s, vertical cm/s, heading deg16, turn rate deg16/s */
-  int va;                     /* sub-step velocity accumulator, cm/s * ms */
-  int air, pose, push_ms, scrape, plough, tuck, surface;
+  int slip, lat, load;        /* sideways skid cm/s; sideways and normal acceleration cm/s^2 */
+  int wmax, rot, up;          /* steering limit; rotation in the air; height up a gully wall */
+  int air, air_ms, pose, push_ms, scrape, skid_ms, plough, tuck, surface;
+  int32_t jump_s;
 } skier_t;
+/* A run sampled every half second: the ghost of the best run on each piste,
+ * kept in a console save, and the telemetry written to a microSD card. */
+#define GHOST_MAX 640
+#define GHOST_MS 500
+#define GHOST_MAGIC 0x33474d53u   /* "SMG3" */
+typedef struct { uint32_t magic, ms; uint16_t n; uint8_t veh, course; } ghost_head_t;
+typedef struct { uint16_t s; int16_t x; uint8_t frame, kmh; } ghost_pt_t;   /* dm, cm */
+typedef struct { ghost_head_t h; ghost_pt_t pt[GHOST_MAX]; } ghost_t;
+typedef struct { uint32_t best[NPISTE][NVEH]; uint8_t course, veh, cond, assist; } records_t;
+#define SAVE_SCHEMA 3
 static struct {
   int mode, course, crashes, checks, misses_near, top_kmh, score, cam_yaw, best_rank;
-  uint32_t now, last_ms, mode_ms, run_ms, limit_ms, input_prev, toast_until, attract_ms, push_ready;
+  uint32_t now, last_ms, mode_ms, run_ms, limit_ms, input_prev, held_press, toast_until, attract_ms, push_ready;
   uint8_t joined, mp_ready, peers_online, hiss_on, wind_on, scrape_on, hiss_note, finished;
+  int veh, cond;              /* vehicle and weather of this run */
+  int sel_veh, sel_cond;      /* the player's choice (the demo varies its own) */
+  int menu, demo, steer, voices, whoosh, whoosh_ob, show_ghost, record, save_todo, hop;
+  uint32_t save_ms;
   int ai;                     /* autopilot drives the skier (attract mode) */
   int assist;                 /* MAESTRO: instructor steering while no Left/Right is held */
   char toast[26];
@@ -310,20 +400,34 @@ static struct {
 static skier_t p;
 static obj_t ob[OBJ_MAX];
 static int nob;
+static ghost_t ghost, trace;   /* best run on this piste, run in progress */
+static records_t rec;
+/* The track left in the snow behind the rider. */
+#define TRK 32
+static struct { int32_t s; int16_t x, w; } trk[TRK];
+static int trk_n;
 
 /* ------------------------------------------------------------------ audio */
 enum { CH_HISS, CH_WIND, CH_SCRAPE, CH_CHIME, CH_THUD, CH_CRASH, CH_WHOOSH, CH_CLICK };
-enum { I_HISS = 8, I_WIND, I_SCRAPE, I_CHIME, I_THUD, I_CRASH, I_CLICK, I_WHOOSH };
+enum { I_HISS = 8, I_WIND, I_SCRAPE, I_CHIME, I_THUD, I_CRASH, I_CLICK, I_WHOOSH, I_BOARD, I_BOB };
 static void audio_quiet(void) {
   prg32_audio_stop_track();
   prg32_audio_stop_all();
   for (int i = 0; i < 8; i++) { prg32_audio_note_off((uint8_t)i); prg32_audio_set_channel_volume((uint8_t)i, 255); }
   g.hiss_on = g.wind_on = g.scrape_on = 0;
+  g.whoosh = -1;
 }
 static void music_play(int track) { audio_quiet(); prg32_audio_play_track((uint16_t)track); }
 static void sfx(int ch, int inst, int note, int vol, int pan) {
   if (g.ai) return;   /* the attract demo plays music only */
   prg32_audio_note_on_pan((uint8_t)ch, (uint8_t)inst, (uint8_t)clampi(note, 0, 127), (uint8_t)clampi(vol, 0, 255), (int8_t)clampi(pan, -64, 63));
+}
+/* A sound that passes by: started with a voice handle, so ski_audio() can
+ * move its pan with whoever makes it, whatever its channel plays next. */
+static void sfx_pass(int ob_i, int inst, int note, int vol) {
+  if (g.ai) return;
+  g.whoosh = prg32_audio_note_handle(CH_WHOOSH, (uint8_t)inst, (uint8_t)note, (uint8_t)vol, 420);
+  g.whoosh_ob = ob_i;
 }
 static void held_off(void) {
   if (g.hiss_on) prg32_audio_note_off(CH_HISS);
@@ -331,7 +435,7 @@ static void held_off(void) {
   if (g.scrape_on) prg32_audio_note_off(CH_SCRAPE);
   g.hiss_on = g.wind_on = g.scrape_on = 0;
 }
-/* Continuous stereo ski sound: snow hiss follows speed and heading, wind
+/* Continuous stereo sound: snow hiss follows speed and heading, wind
  * grows with v^2 and gusts across the stereo field, carving/snowplough
  * scrape sits on the side of the skis. */
 static void ski_audio(void) {
@@ -339,10 +443,12 @@ static void ski_audio(void) {
   int kmh = p.v * 36 / 1000;
   int hiss = (p.air || g.mode != PLAY || p.v < 60) ? 0 : clampi(70 + kmh * 2, 0, 235);
   int pan = clampi(p.h / 24 + (int)(p.x / 120), -60, 60);
-  int note = clampi(38 + kmh / 4, 38, 70);
+  int note = clampi((g.veh == V_BOB ? 30 : (g.veh == V_BOARD ? 34 : 38)) + kmh / 4, 28, 70);
+  int inst = g.veh == V_SKI ? I_HISS : (g.veh == V_BOARD ? I_BOARD : I_BOB);   /* skis hiss, a board hums, a hull rumbles */
+  if (hiss) hiss = clampi(hiss * (G + p.load) / (2 * G), 0, 240);                 /* louder pressed into a dip or a turn */
   if (p.surface == 2) note += 6;   /* ice rasps higher */
   if (hiss) {
-    if (!g.hiss_on || absi(note - g.hiss_note) >= 3) { sfx(CH_HISS, I_HISS, note, hiss, pan); g.hiss_on = 1; g.hiss_note = (uint8_t)note; }
+    if (!g.hiss_on || absi(note - g.hiss_note) >= 3) { sfx(CH_HISS, inst, note, hiss, pan); g.hiss_on = 1; g.hiss_note = (uint8_t)note; }
     else { prg32_audio_set_channel_volume(CH_HISS, (uint8_t)hiss); prg32_audio_set_channel_pan(CH_HISS, (int8_t)pan); }
   } else if (g.hiss_on) { prg32_audio_note_off(CH_HISS); g.hiss_on = 0; }
   int wind = g.mode == PLAY ? clampi((kmh - 25) * (kmh - 25) / 12, 0, 220) : 0;
@@ -351,6 +457,11 @@ static void ski_audio(void) {
     if (!g.wind_on) { sfx(CH_WIND, I_WIND, 34 + kmh / 6, wind, gust); g.wind_on = 1; }
     else { prg32_audio_set_channel_volume(CH_WIND, (uint8_t)wind); prg32_audio_set_channel_pan(CH_WIND, (int8_t)gust); }
   } else if (g.wind_on) { prg32_audio_note_off(CH_WIND); g.wind_on = 0; }
+  if (g.whoosh > 0) {        /* the near miss goes past: pan toward its side as it falls behind */
+    obj_t *o = &ob[g.whoosh_ob];
+    int d = o->x - (int)p.x, back = imax((int)(p.s - o->s), 0);
+    if (prg32_audio_voice_set_pan(g.whoosh, (int8_t)clampi(d * (100 + back / 4) / 900, -64, 63)) != 0) g.whoosh = -1;
+  }
   int scrape = (p.air || g.mode != PLAY) ? 0 : clampi(p.scrape, 0, 240);
   if (scrape > 20) {
     int sp = clampi(-sgn(p.w) * 50, -60, 60);
@@ -361,14 +472,14 @@ static void ski_audio(void) {
 
 /* --------------------------------------------------------------- sprites */
 static prg32_indexed_sprite_t spr_l, spr_m, spr_s;
-static uint16_t pals[9][14];
-enum { PAL_PLAYER, PAL_RIVAL, PAL_T0 };
+static uint16_t pals[10][14];
+enum { PAL_PLAYER, PAL_RIVAL, PAL_T0, PAL_GHOST = 9 };
 static void sprite_common(prg32_indexed_sprite_t *d) {
   d->frame_count = SPR_FRAMES; d->palette_count = 14;
   d->bits_per_pixel = PRG32_SPRITE_BPP_4; d->transparent_index = 0; d->palette = pals[0];
 }
 static void make_sprites(void) {
-  static const uint8_t jackets[9][5] = {   /* jacket, shade, trousers, lit, helmet */
+  static const uint8_t jackets[10][5] = {   /* jacket, shade, trousers, lit, helmet */
     {CI(5,0,0), CI(3,0,0), CI(0,0,2), CI(0,1,4), CI(5,5,5)},
     {CI(0,4,1), CI(0,2,0), CI(1,1,1), CI(2,2,2), CI(5,5,0)},
     {CI(3,0,4), CI(2,0,2), CI(1,1,1), CI(2,2,3), CI(5,2,4)},
@@ -378,12 +489,13 @@ static void make_sprites(void) {
     {CI(2,4,0), CI(1,2,0), CI(2,1,0), CI(3,2,1), CI(0,1,4)},
     {CI(5,5,1), CI(4,3,0), CI(0,0,1), CI(0,1,3), CI(5,0,0)},
     {CI(1,2,5), CI(0,0,3), CI(2,2,2), CI(3,3,3), CI(5,5,5)},
+    {CI(3,5,5), CI(2,4,5), CI(2,3,5), CI(3,4,5), CI(4,5,5)},   /* the ghost: ice blue */
   };
-  for (int i = 0; i < 9; i++) {
+  for (int i = 0; i < 10; i++) {
     uint16_t *q = pals[i];
     q[0] = 0; q[1] = c565(BLACK); q[2] = c565(jackets[i][0]); q[3] = c565(jackets[i][1]);
     q[4] = c565(jackets[i][2]); q[5] = c565(jackets[i][3]); q[6] = c565(jackets[i][4]); q[7] = c565(ORANGE);
-    q[8] = c565(i == PAL_RIVAL ? ORANGE : YELLOW); q[9] = c565(GREY); q[10] = c565(CI(1, 1, 1));
+    q[8] = c565(i == PAL_GHOST ? CI(3, 4, 5) : (i == PAL_RIVAL ? ORANGE : (i > PAL_RIVAL && (i & 1) ? CI(5, 1, 3) : YELLOW))); q[9] = c565(GREY); q[10] = c565(CI(1, 1, 1));
     q[11] = c565(WHITE); q[12] = c565(CI(3, 3, 4)); q[13] = c565(CI(4, 5, 5));
   }
   spr_l.pixels = spr_24x32; spr_l.width = 24; spr_l.height = 32;
@@ -410,6 +522,9 @@ static void add_obj(int32_t s, int x, int type) {
   o->pal = (uint8_t)(PAL_T0 + rnd() % 7);
   o->phase = (uint16_t)(rnd() % 5760);
 }
+/* Turns no faster than the speed allows: at most ~45 degrees across the fall
+ * line, so rate * amplitude / 2 stays below the forward speed. */
+static uint16_t turn_rate(int v, int amp) { return (uint16_t)clampi(v * (1100 + (int)(rnd() % 600)) / amp, 250, 2400); }
 static void place_objects(int c) {
   nob = 0;
   seed = 0x5a17u + (uint32_t)c * 977u;   /* identical layout on every networked console */
@@ -421,7 +536,9 @@ static void place_objects(int c) {
     if (mname < 0) add_obj(s, 0, OB_LIFT);
     else { add_obj(imax(s, 600), (mside ? 1 : -1) * (hw + 1300), OB_HUT); ob[nob - 1].name = (uint8_t)mname; }
   }
+  if (DIFF[c] > 0) { add_obj((int32_t)(c_n / 2) * STEP, -c_hw[c_n / 2] + 330, OB_CAT); ob[nob - 1].v = -110; }
   int dens = DIFF[c] == 0 ? 230 : (DIFF[c] == 1 ? 150 : 90);
+  int iced = 0;                                             /* nobody lingers right below ice or moguls */
   for (int k = 9; k < c_n - 6; k++) {
     int32_t s = (int32_t)k * STEP + (int32_t)(rnd() % 600);
     int hw = c_hw[k];
@@ -430,45 +547,63 @@ static void place_objects(int c) {
     int lat = (int)(rnd() % (unsigned)(2 * hw - 300)) - hw + 150;
     unsigned r = rnd() % 1000;
     if (k % 30 == 0) { add_obj((int32_t)k * STEP, 0, OB_CHECK); continue; }
+    if (k < iced && r < 340) continue;
     if ((int)r < dens) {                                    /* holiday crowd */
       add_obj(s, lat, OB_TOURIST);
       obj_t *o = &ob[nob - 1];
       o->v = (int16_t)(260 + rnd() % 420);
       o->amp = (int16_t)(250 + rnd() % (unsigned)imax(hw - 400, 300));
       o->base = (int16_t)clampi(lat, -hw + o->amp / 2, hw - o->amp / 2);
-      o->rate = (uint16_t)(1400 + rnd() % 1400);
+      o->rate = turn_rate(o->v, o->amp);
       continue;
     }
     r -= (unsigned)dens;
+    if (r < 45) {                                           /* snowboarders on their way down */
+      add_obj(s, lat, OB_RIDER);
+      obj_t *o = &ob[nob - 1];
+      o->v = (int16_t)(500 + rnd() % 450);
+      o->amp = (int16_t)(300 + rnd() % (unsigned)imax(hw - 500, 200));
+      o->base = (int16_t)clampi(lat, -hw + o->amp / 2, hw - o->amp / 2);
+      o->rate = turn_rate(o->v, o->amp);
+      continue;
+    }
+    if (r < 65 && DIFF[c] < 2) {                            /* a family on a bob, straight down */
+      add_obj(s, clampi(lat, -hw + 300, hw - 300), OB_SLED);
+      ob[nob - 1].v = (int16_t)(350 + rnd() % 250); ob[nob - 1].amp = 60; ob[nob - 1].rate = 700;
+      continue;
+    }
+    r -= 45;
     if (r < 40 && DIFF[c] == 0) {                           /* ski school line */
       for (int i = 0; i < 4; i++) {
         add_obj(s - i * 260, lat, OB_KID);
         obj_t *o = &ob[nob - 1];
         o->v = 230; o->amp = 450; o->base = (int16_t)clampi(lat, -hw + 400, hw - 400);
-        o->rate = 1500; o->phase = (uint16_t)(5760 - i * 300); o->pal = (uint8_t)(i == 0 ? PAL_T0 + 6 : PAL_T0 + 1 + (i & 1));
+        o->rate = 700; o->phase = (uint16_t)(5760 - i * 790); o->pal = (uint8_t)(i == 0 ? PAL_T0 + 6 : PAL_T0 + 1 + (i & 1));
       }
       continue;
     }
     if (r < 90) { add_obj(s, lat, OB_BOARDER); continue; }
     if (r < 170) { add_obj(s, (rnd() & 1 ? 1 : -1) * (hw + 250), OB_CANNON); continue; }
-    if (r < 250 && c_sin[k] > 1000) { add_obj(s, clampi(lat, -hw + 700, hw - 700), OB_MOGULS); ob[nob - 1].w = (int16_t)(500 + rnd() % 300); continue; }
-    if (r < 290) { add_obj(s, clampi(lat, -hw + 500, hw - 500), OB_ICE); ob[nob - 1].w = (int16_t)(350 + rnd() % 250); continue; }
+    if (r < 250 && c_sin[k] > 1000) { add_obj(s, clampi(lat, -hw + 700, hw - 700), OB_MOGULS); ob[nob - 1].w = (int16_t)(500 + rnd() % 300); iced = k + 5; continue; }
+    if (r < 290) { add_obj(s, clampi(lat, -hw + 500, hw - 500), OB_ICE); ob[nob - 1].w = (int16_t)(350 + rnd() % 250); iced = k + 5; continue; }
     if (r < 330 && DIFF[c] < 2 && c_sin[k] < 1400) { add_obj(s, clampi(lat, -hw + 400, hw - 400), OB_KICKER); ob[nob - 1].w = 220; continue; }
   }
-  if (DIFF[c] > 0) { add_obj((int32_t)(c_n / 2) * STEP, -c_hw[c_n / 2] / 3, OB_CAT); ob[nob - 1].v = -110; }
   add_obj(c_len, 0, OB_FINISH);
 }
 static void update_objects(void) {
   for (int i = 0; i < nob; i++) {
     obj_t *o = &ob[i];
-    if (o->type == OB_TOURIST || o->type == OB_KID) {
+    if (MOVING(o->type)) {
       if (o->s > p.s + 60000 || o->s < p.s - 20000) continue;
-      if (o->s < c_len - 1500) o->s += o->v * DT / 1000;
+      /* The skiers' code: whoever comes from behind gives way. */
+      int v = o->v, behind = p.s - o->s, yield = behind > -250 && behind < 1500 && absi(o->x - (int)p.x) < 420;
+      if (yield && behind > 0) v = imin(v, p.v * 3 / 4);
+      if (o->s < c_len - 1500) o->s += v * DT / 1000;
       else {                       /* at the arrival they step aside behind the fence */
         int side = (o->base < 0 ? -1 : 1) * (lerp16(c_hw, o->s) + 350);
         o->base = (int16_t)(o->base + clampi(side - o->base, -12, 12)); o->amp = (int16_t)imax(o->amp - 8, 60);
       }
-      o->phase = (uint16_t)((o->phase + o->rate * DT / 1000) % 5760);
+      if (!yield) o->phase = (uint16_t)((o->phase + o->rate * DT / 1000) % 5760);
       o->x = (int16_t)(o->base + o->amp * isin(o->phase) / 8192);
     } else if (o->type == OB_CAT) {
       if (o->s > STEP * 5) o->s += o->v * DT / 1000;
@@ -477,190 +612,339 @@ static void update_objects(void) {
   }
 }
 
-/* ------------------------------------------------------------------ skier */
+/* ------------------------------------------------------------------ rider */
 static void toast(const char *s) { scopy(g.toast, s); g.toast_until = g.now + 1600; }
 static void reset_skier(void) {
   memset(&p, 0, sizeof p);
-  p.s = 400; p.alt = lerp32(c_alt, p.s);
+  p.s = 400; p.alt = lerp32(c_alt, p.s); p.load = G; p.pose = VBASE[g.veh];
+  trk_n = 0;
 }
 static void crash(int reason) {
   g.crashes++;
   g.crash_reason = reason;
-  p.v = 0; p.w = 0; p.air = 0;
+  /* Hitting a tree, a wall or a snowcat stops the rider; any other fall is a
+   * slide on the snow that friction brings to rest (see tumble()). */
+  int keep = (reason == 2 || reason == 3 || reason == 5) ? 0 : 160;
+  p.vs = mq(p.vs, keep * 16); p.vx = mq(p.vx, keep * 16);
+  p.v = 0; p.w = 0; p.air = 0; p.vy = 0; p.rot = 0; p.slip = 0; p.lat = 0; p.load = G; p.up = 0;
   held_off();
   sfx(CH_CRASH, I_CRASH, 40, 240, clampi((int)(p.x / 60), -60, 60));
   sfx(CH_THUD, I_THUD, 30, 255, 0);
   g.mode = CRASH; g.mode_ms = g.now;
 }
 static int ground_at(int32_t s) { return (int)lerp32(c_alt, s); }
+/* A fallen rider slides on: clothes and gear drag at mu ~ 0.45. */
+static void tumble(void) {
+  int hw = lerp16(c_hw, p.s);
+  int a = (G * 45 / 100 * lerp16(c_cos, p.s) - G * lerp16(c_sin, p.s)) / 4096;
+  int32_t dv = imax(a, 120) * 8448 / 1000;
+  p.vs = p.vs > dv ? p.vs - dv : 0;
+  p.vx -= p.vx / 8;
+  p.s += (p.vs >> 8) * DT / 1000;
+  p.x = clampi((int)(p.x + (p.vx >> 8) * DT / 1000), -hw - 200, hw + 200);
+  if (p.s > c_len - 200) { p.s = c_len - 200; p.vs = 0; }
+  p.alt = ground_at(p.s);
+}
 
 static int ap_avoid;   /* the autopilot is steering round a hazard */
+static int ap_blocked; /* no line is clear: brake */
+static int ap_steer;   /* its proportional steering, -127..127 */
 /* MAESTRO line choice: score lateral lines across the piste against every
- * hazard in the next ~2 s (people where they will be when we arrive) and
+ * hazard in the next ~2.5 s (people where they will be when we arrive) and
  * take the cheapest, preferring small corrections. No pointers, no heap. */
+static int ap_x(int x, int ms) {   /* where a turn to line x has taken us after ms */
+  int f = (ms / 8) * (ms / 8), lag = g.veh == V_BOB ? 24000 : 17000;
+  int d = f / 64 * 256 / imax((f + lag) / 64, 1);
+  return (int)p.x + (x - (int)p.x) * d / 256;
+}
 static uint32_t autopilot(void) {
-  int hw = lerp16(c_hw, p.s);
-  int look = imax(3500, p.v * 2);
-  int16_t hx[12], hr[12]; int32_t hd[12]; int nh = 0;
-  for (int i = 0; i < nob && nh < 12; i++) {
+  int hw = lerp16(c_hw, p.s), veh = g.veh;
+  int look = imax(3500, p.v * 5 / 2);
+  int aim = imax(1600, p.v * (veh == V_BOB ? 14 : 11) / 10);
+  int16_t hx[16], hr[16], ht[16]; int nh = 0;
+  for (int i = 0; i < nob && nh < 16; i++) {
     obj_t *o = &ob[i];
     int32_t ds = o->s - p.s;
     if (ds < -100 || ds > look) continue;
     if (o->type > OB_ICE || o->type == OB_CANNON) continue;
-    int rad = o->type == OB_CAT ? 520 : (o->type == OB_MOGULS || o->type == OB_ICE ? o->w + 120 : 200);
-    int ox = o->x;
-    if (o->type == OB_TOURIST || o->type == OB_KID) {
+    int rad = o->type == OB_CAT ? 440 : (o->type == OB_MOGULS || o->type == OB_ICE ? o->w + 120 : 210);
+    if (veh == V_BOB || o->type == OB_SLED) rad += 50;
+    int ox = o->x, t = (int)(imax((int)ds, 0) * 1000 / imax(p.v, 300));   /* ms until we are there */
+    if (MOVING(o->type)) {
       int moving = o->s < c_len - 1500;
       int closing = imax(p.v - (moving ? o->v : 0), 150);
       int t_ms = (int)(imax((int)ds, 0) * 1000 / closing);
       ox = o->base + o->amp * isin((int)((o->phase + (int32_t)o->rate * t_ms / 1000) % 5760)) / 8192;
-      rad += absi(ox - o->x) / 4;
+      rad += absi(ox - o->x) / 5;
+      t = t_ms;
     }
-    hx[nh] = (int16_t)ox; hr[nh] = (int16_t)rad; hd[nh] = ds; nh++;
+    if (t > 3500) continue;
+    hx[nh] = (int16_t)ox; hr[nh] = (int16_t)rad; ht[nh] = (int16_t)t; nh++;
   }
   int target = 0;
-  ap_avoid = 0;
+  ap_avoid = ap_blocked = 0;
   if (nh) {
     int best = 1 << 30, here = 1 << 30;
     for (int x = -hw + 220; x <= hw - 220; x += 80) {
       int cost = absi(x - (int)p.x) / 4 + absi(x) / 16;
       for (int k = 0; k < nh; k++) {
         /* the line between here and x, sampled where the hazard will be */
-        int frac = (int)clampi((int)(hd[k] * 256 / 1600), 0, 256);
-        int lx = (int)p.x + (x - (int)p.x) * frac / 256;
-        int gap = absi(lx - hx[k]) - hr[k];
-        if (gap < 160) cost += (160 - gap) * 40 * 4096 / (int)(4096 + hd[k]);
+        int gap = absi(ap_x(x, ht[k]) - hx[k]) - hr[k];
+        if (gap < 160) cost += (160 - gap) * 40 * 1500 / (1500 + ht[k]) * (gap < 0 ? 2 : 1);
       }
       if (cost < best) { best = cost; target = x; }
       if (absi(x - (int)p.x) < 40) here = cost;
     }
     ap_avoid = here > absi((int)p.x) / 16 + 200;
+    for (int k = 0; k < nh; k++) {       /* still in the way? brake while there is room, then only steer */
+      int gap = absi(ap_x(target, ht[k]) - hx[k]) - hr[k];
+      if (ht[k] > 450 && ht[k] < 2200 && gap < -50 && p.v > 400) ap_blocked = 1;
+    }
   }
   target = clampi(target, -hw + 200, hw - 200);
-  int aim = 1600;
+  /* Heading for that line plus the bend ahead; the turn rate that gets there
+   * in a third of a second, as a share of what the edges allow now. */
   int dphi = lerp16(c_phi, p.s + aim) - lerp16(c_phi, p.s);
-  int want = clampi((target - (int)p.x) * 916 / aim + dphi, -40 * 16, 40 * 16);
+  int want = clampi((target - (int)p.x) * 916 / aim + dphi / 2, -40 * 16, 40 * 16);
+  int bend = (lerp16(c_phi, p.s + 1000) - lerp16(c_phi, p.s)) * (p.v >> 2) / 250;   /* deg16/s to follow the piste */
+  ap_steer = clampi(((want - p.h) * 3 + bend) * 127 / imax(p.wmax, 160), -127, 127);
+  if (absi(p.slip) > 250 && ap_steer * sgn(p.slip) > 0) ap_steer = 0;    /* never steer the leading edge into a skid */
+  if (p.air) {                                              /* in the air: tips back in line with the flight */
+    int off = p.h + p.w / 6 - iatan2((int)(p.vx >> 8), imax((int)(p.vs >> 8), 1));
+    ap_steer = clampi(-off / 3, -100, 100);
+  }
   uint32_t in = 0;
-  if (p.h < want - 24) in |= PRG32_BTN_RIGHT;
-  else if (p.h > want + 24) in |= PRG32_BTN_LEFT;
+  if (ap_steer > 24) in |= PRG32_BTN_RIGHT;
+  else if (ap_steer < -24) in |= PRG32_BTN_LEFT;
+  /* Speed: a limit per piste colour, and no faster than the bends 1-4 s
+   * ahead can be held with half the grip. */
+  static const int16_t VMAX[3] = {76, 88, 94};
+  int vmax = VMAX[DIFF[g.course]] * (veh == V_SKI ? 100 : (veh == V_BOARD ? 92 : 76)) / 100;
+  if (g.cond == C_ICE) vmax = vmax * 88 / 100;
+  int hold = GRIP[veh][0] / 16 * (COND_GRIP[g.cond] / 16) / 16;    /* Q12 */
+  for (int d = 500; d <= imax(3000, p.v * 5 / 2); d += 1000) {
+    int turn = absi(lerp16(c_phi, p.s + d + 1500) - lerp16(c_phi, p.s + d));     /* deg16 in 15 m */
+    if (turn > 12) vmax = imin(vmax, isqrt((uint32_t)(hold * G / 8192 * (1375000 / turn))) * 36 / 1000);
+  }
+  if (ap_avoid) vmax = vmax * (veh == V_BOB ? 3 : 4) / (veh == V_BOB ? 4 : 5);                       /* people ahead: ease off early */
   int kmh = p.v * 36 / 1000;
-  int vmax = DIFF[g.course] == 2 ? 92 : (DIFF[g.course] == 1 ? 86 : 74);
-  if (kmh > vmax + 6) in |= PRG32_BTN_DOWN;
-  else if (kmh < vmax && absi(p.h - want) < 64 && !ap_avoid) in |= PRG32_BTN_UP;
-  if ((p.v < 450 || (p.v < 700 && lerp16(c_sin, p.s) < 330)) && g.now >= g.push_ready) in |= PRG32_BTN_B;   /* skate and pole the flats */
+  if ((kmh > vmax + 5 || ap_blocked) && absi(p.slip) < (veh == V_BOB ? 500 : 900)) in |= PRG32_BTN_DOWN;   /* let the edges bite again between brakes */
+  else if (kmh < vmax - 2 && absi(p.h - want) < 96 && !ap_avoid) in |= PRG32_BTN_UP;
+  if (p.v < imin(PUSH_V[veh], lerp16(c_sin, p.s) < 330 ? 700 : 450) && g.now >= g.push_ready) in |= PRG32_BTN_B;   /* skate and pole the flats */
   return in;
 }
 
-static void recover(void) {   /* back on the skis after a fall, clear of the crowd */
+static void recover(void) {   /* back up after a fall, clear of the crowd */
   int hw = lerp16(c_hw, p.s);
-  p.x = clampi((int)p.x, -hw + 250, hw - 250); p.h = 0; p.w = 0; p.v = 0;
+  p.x = clampi((int)p.x, -hw + 250, hw - 250); p.h = 0; p.w = 0; p.v = 0; p.vs = p.vx = 0; p.vy = 0;
   p.alt = ground_at(p.s);
+  trk_n = 0;
   for (int i = 0; i < nob; i++) if (ob[i].s > p.s - 400 && ob[i].s < p.s + 400 && ob[i].type <= OB_CANNON) ob[i].s += 900;
 }
-static void physics_step(uint32_t in, uint32_t press) {
-  int sinT = lerp16(c_sin, p.s), cosT = lerp16(c_cos, p.s);
+
+/* On the snow. Works in the vehicle's frame: f along the heading, l to its
+ * right. Returns 1 when the vehicle leaves the ground. */
+static int glide(uint32_t press, int steer, int surf, int on_kicker, int hw) {
+  int veh = g.veh, sinT = lerp16(c_sin, p.s), cosT = lerp16(c_cos, p.s);
+  int vm = (int)(p.vs >> 8);
+  /* Load on the snow: gravity's normal part plus v^2 * curvature. */
+  int dsin = lerp16(c_sin, p.s - 500) - lerp16(c_sin, p.s + 500);
+  int load = G * cosT / 4096 + (int)(((int64_t)(vm * vm) * dsin) >> 12) / STEP;
+  int lift = load <= 0 && vm > 900;
+  load = clampi(load, 40, 3 * G);
+  /* Gravity in the plane of the snow; a gully wall pulls back to the bed. */
+  int side = sgn((int)p.x), out = absi((int)p.x) - hw, wl = wall_of(env_at(p.s), side);
+  int up = wl && out > WALL_FOOT ? out - WALL_FOOT : 0;
+  int gs = G * sinT / 4096, gx = 0;
+  if (up) { gx = -side * (G * WALL_SC[wl] / 4096); load = load * WALL_CS[wl] / 4096; }
+  int rise = up ? up * WALL_H[wl] / WALL_RUN[wl] : 0;
+  p.up += clampi(rise - p.up, -150, 150);
+  /* Steering: a carved arc needs v*w sideways from the edges, so the turn
+   * rate they can hold falls as 1/v. Braking releases the edges: the vehicle
+   * pivots past that limit and skids. */
+  int grip = GRIP[veh][surf] / 16 * (COND_GRIP[g.cond] / 16) / 16;
+  int lim = load * grip / 4096;
+  int ch = icos(p.h), sh = isin(p.h);
+  int gf = (gs * ch + gx * sh) / 4096, gl = (gx * ch - gs * sh) / 4096;
+  int wmax = imin(PIVOT[veh], p.v * 917 / RMIN[veh] + (veh == V_BOB ? 18 : 45) * 16);
+  if (!p.plough) wmax = imin(wmax, imax(lim - absi(gl), lim / 4) * 917 / imax(p.v, 1));
+  if (p.tuck) wmax = wmax * 5 / 8;
+  p.wmax = imax(wmax, 16);
+  int target = steer * p.wmax / 127;
+  /* Released, the vehicle drifts back toward the fall line. */
+  if (!steer) target = clampi(-p.h * 2, -imin(wmax, 8 * 16 + sinT / 42), imin(wmax, 8 * 16 + sinT / 42));
+  p.w += clampi(target - p.w, -ROLL[veh], ROLL[veh]);
+  p.h = clampi(p.h + p.w * DT / 1000, -85 * 16, 85 * 16);
+  if (up && -side * p.h < 40 * 16) p.h -= side * clampi(up / 10 + 8, 8, 60);   /* flat on a bank, the tips fall toward the bed */
+  ch = icos(p.h); sh = isin(p.h);
+  int32_t vf = mq(p.vs, ch) + mq(p.vx, sh), vl = mq(p.vx, ch) - mq(p.vs, sh);
+  /* Sideways: the edges give what holds the heading, or skid at a part of it. */
+  int need = -(vl * 30 / 256) - gl;
+  int al = need, skid = absi(need) > lim;
+  if (skid) { int hold = lim * SLIDE[veh] / 4096; al = clampi(need, -hold, hold); }
+  /* Air drag acts against the whole velocity, so a sideways skid feels it too. */
+  int k = DRAG[veh][p.plough || skid ? 2 : (p.tuck ? 1 : 0)];
+  int air = p.v * p.v / k, vn = imax(p.v, 1);
+  int32_t nl = vl + (al + gl - (int)(vl >> 8) * air / vn) * 8448 / 1000;
+  /* Along: gravity, friction on the total load, brakes, air drag. */
+  int hyp = isqrt((uint32_t)(load * load + al * al));
+  int mu = imax(MU[veh][surf] + COND_MU[g.cond], 40);
+  int af = hyp * mu / 4096 + (p.plough ? load * BRAKE[veh] / 4096 * (surf == 2 ? 1 : 3) / 3 : 0);
+  int32_t loss = (af + absi((int)(vf >> 8)) * air / vn) * 8448 / 1000;
+  int32_t nf = vf + gf * 8448 / 1000;
+  nf = nf > loss ? nf - loss : (nf < -loss ? nf + loss : 0);
+  int hop = 0;
+  if (press & PRG32_BTN_B) {
+    if ((nf >> 8) < PUSH_V[veh]) {
+      if (g.now >= g.push_ready) {
+        int v0 = (int)(nf >> 8), v1 = isqrt((uint32_t)(v0 * v0 + PUSH_E[veh]));
+        nf += imin(v1 - v0, 95) * 256;
+        p.push_ms = (int)g.now + 280; g.push_ready = g.now + 260;
+        sfx(CH_CLICK, I_CLICK, veh == V_SKI ? 84 : 60, 150, -30); sfx(CH_WHOOSH, I_CLICK, veh == V_SKI ? 79 : 55, 120, 30);
+      }
+    } else if (veh != V_BOB) hop = 1;                      /* an ollie: the legs throw the body up at ~2 m/s */
+  }
+  int32_t df = nf - vf, dl = nl - vl;
+  p.vs += mq(df, ch) - mq(dl, sh);
+  p.vx += mq(df, sh) + mq(dl, ch);
+  if (p.vs < 0) p.vs = 0;
+  p.slip = skid ? (int)(nl >> 8) : 0;
+  p.skid_ms = skid && absi(p.slip) > 300 ? p.skid_ms + DT : 0;
+  p.lat = al; p.load = hyp;
+  p.scrape = clampi(absi(p.slip) / 2, 0, 200) + (p.plough && p.v > 100 ? 120 : 0) + (surf == 2 ? 60 : 0) + (absi(al) > 500 ? (absi(al) - 500) / 6 : 0) + (up ? 60 : 0);
+  /* A board sliding sideways trips when the leading edge bites. */
+  if (veh == V_BOARD && !p.plough && p.skid_ms > 200 && absi(p.slip) > 450 && p.v > 700 && steer * sgn(p.slip) > 60) { crash(6); return 0; }
+  /* Leaving the ground: a ramp (4 m long, 80 cm high), a crest the load says
+   * cannot hold us, a hop, or a mogul the legs cannot absorb. */
+  int pop = 0;
+  if (on_kicker && vm > 300) pop = vm / 5 + (hop ? 170 : 0) + 1;
+  else if (hop) pop = 200;
+  else if (surf == 3 && p.v > 500 && (hash((uint32_t)(p.s / 240)) & 3) == 0) {
+    sfx(CH_THUD, I_THUD, 36 + (int)(rnd() % 6), 150, clampi((int)p.x / 80, -50, 50));
+    if (p.v > (veh == V_SKI ? 1500 : (veh == V_BOARD ? 1300 : 900))) pop = p.v / 9;
+  }
+  if (!pop && !lift) return 0;
+  p.vy = pop - vm * sinT / 4096;
+  p.vs = mq(p.vs, cosT);                                    /* horizontal part, for the flight */
+  p.air = 1; p.air_ms = 0; p.rot = 0; p.jump_s = p.s; p.alt = ground_at(p.s) + 2; p.lat = 0;
+  if (pop > 150) sfx(CH_WHOOSH, I_WHOOSH, 60, 200, 0);
+  return 1;
+}
+/* In the air: a ballistic arc with drag; the rider can wind up a rotation. */
+static void fly(int steer) {
+  int veh = g.veh;
+  p.air_ms += DT;
+  p.load = 0; p.lat = 0; p.scrape = 0; p.slip = 0;
+  p.up = p.up * 7 / 8;
+  int target = steer * SPIN[veh] / 127;
+  p.w += clampi(target - p.w, -ROLL[veh] * 2 / 3, ROLL[veh] * 2 / 3);
+  int turn = p.w * DT / 1000;
+  p.h += turn; p.rot += turn;
+  int k = DRAG[veh][p.tuck ? 1 : 0];
+  p.vs -= (p.vs >> 8) * p.v / k * 8448 / 1000;
+  p.vx -= (p.vx >> 8) * p.v / k * 8448 / 1000;
+  p.vy -= G * DT / 1000;
+  p.alt += p.vy * DT / 1000;
+}
+static void land(int gnd) {
+  int veh = g.veh, sinT = lerp16(c_sin, p.s), cosT = lerp16(c_cos, p.s);
+  int vh = (int)(p.vs >> 8);
+  /* Split the velocity: the part into the snow is the impact, the part along
+   * the slope is kept, so a steep landing turns height into speed. */
+  int impact = -(vh * sinT / 4096 + p.vy * cosT / 4096);
+  p.vs = mq(p.vs, cosT) - mq(p.vy * 256, sinT);
+  p.alt = gnd; p.air = 0; p.vy = 0;
+  int dir = iatan2((int)(p.vx >> 8), imax((int)(p.vs >> 8), 1));
+  int rel = wrap180(p.h - dir);
+  if (veh == V_BOARD && absi(rel) > 1440) rel -= sgn(rel) * 2880;      /* a board rides switch too */
+  int half = (absi(p.rot) + 45 * 16) / 2880;
+  p.h = clampi(dir + rel, -85 * 16, 85 * 16); p.w = 0;
+  int bad = absi(rel) > (veh == V_BOB ? 32 : 50) * 16 && p.v > 500;
+  int metres = (int)((p.s - p.jump_s) / 100);
+  if (bad || impact > LAND_CRASH[veh] || (impact > LAND_HARD[veh] && absi(rel) > 28 * 16)) { crash(1); return; }
+  if (impact > LAND_HARD[veh]) { p.vs -= p.vs / 6; toast("HARD LANDING"); }
+  else if (half) {
+    char b[26];
+    int n = half * 180;
+    num(b, n, n > 999 ? 4 : 3);
+    int l = slen(b); b[l++] = ' '; b[l++] = '+'; num(b + l, half * 250, 4);
+    toast(b); g.score += half * 250;
+  } else if (metres >= 8) {
+    char b[26];
+    int l = scopy(b, "JUMP "); num(b + l, metres, 2); scopy(b + l + 2, " M");
+    toast(b); g.score += metres * 10;
+  }
+  p.load = G + impact * 3 / 2;                               /* the G meter kicks */
+  if (impact > 60) sfx(CH_THUD, I_THUD, veh == V_BOB ? 26 : 30, clampi(90 + impact / 4, 90, 255), 0);
+}
+static void pose(void) {
+  int base = VBASE[g.veh], lean = absi(p.lat) > 560 ? 2 : (absi(p.lat) > 210 ? 1 : 0);
+  if (p.lat < 0) lean = -lean;
+  if (p.air) {
+    int a = wrap180(p.h);
+    p.pose = base + SPR_AIR;
+    if (g.veh != V_BOB && absi(a) > 45 * 16) p.pose = base + (absi(a) > 135 * 16 ? SPR_FRONT : (a > 0 ? SPR_SIDE_R : SPR_SIDE_L));
+  } else if ((int)g.now < p.push_ms) p.pose = base + SPR_PUSH;
+  else if (g.veh != V_BOB && absi(p.h) > 58 * 16) p.pose = base + (p.h > 0 ? SPR_SIDE_R : SPR_SIDE_L);
+  else if (p.plough) p.pose = base + (g.veh == V_SKI && lean ? (lean < 0 ? SPR_LEAN_L1 : SPR_LEAN_R1) : SPR_PLOUGH);
+  else if (p.tuck) p.pose = base + (lean < 0 ? SPR_TUCK_L : (lean > 0 ? SPR_TUCK_R : SPR_TUCK));
+  else p.pose = base + (lean <= -2 ? SPR_LEAN_L2 : (lean == -1 ? SPR_LEAN_L1 : (lean >= 2 ? SPR_LEAN_R2 : (lean == 1 ? SPR_LEAN_R1 : SPR_STRAIGHT))));
+}
+/* One 33 ms step. steer is -127..127: an analog stick sets the edge angle. */
+static void physics_step(uint32_t in, uint32_t press, int steer) {
   int hw = lerp16(c_hw, p.s);
-  int steer = ((in & PRG32_BTN_RIGHT) ? 1 : 0) - ((in & PRG32_BTN_LEFT) ? 1 : 0);
-  p.tuck = (in & PRG32_BTN_UP) && !(in & PRG32_BTN_DOWN);
   p.plough = (in & PRG32_BTN_DOWN) ? 1 : 0;
-  /* Surface under the skis: 0 groomed, 1 powder, 2 ice, 3 moguls. */
-  int surf = absi((int)p.x) > hw ? 1 : 0;
-  int on_kicker = -1;
+  p.tuck = (in & PRG32_BTN_UP) && !p.plough;
+  /* Surface underneath: 0 groomed, 1 powder, 2 ice, 3 moguls. */
+  int surf = absi((int)p.x) > hw ? 1 : 0, on_kicker = 0;
   for (int i = 0; i < nob; i++) {
     obj_t *o = &ob[i];
     if (o->type < OB_MOGULS || o->type > OB_KICKER) continue;
     int32_t ds = p.s - o->s;
-    int len = o->type == OB_KICKER ? 400 : 2500;
-    if (ds < 0 || ds > len || absi((int)p.x - o->x) > o->w) continue;
-    if (o->type == OB_KICKER) on_kicker = i;
+    if (ds < 0 || ds > (o->type == OB_KICKER ? 400 : 2500) || absi((int)p.x - o->x) > o->w) continue;
+    if (o->type == OB_KICKER) on_kicker = 1;
     else surf = o->type == OB_ICE ? 2 : 3;
   }
   p.surface = surf;
-  /* Turning: a carved arc of radius ~13 m limits the turn rate at speed;
-   * at low speed the skier can pivot. Ice cuts the grip, the air most of it. */
-  int carve = p.v * 917 / 1300;                      /* deg16/s */
-  int wmax = clampi(carve, 48 * 16, 105 * 16);
-  if (p.tuck) wmax /= 2;
-  if (surf == 2) wmax = wmax * 2 / 5;
-  if (p.air) wmax /= 6;
-  int target = steer * wmax;
-  /* Released skis drift back toward the fall line (faster on steep snow). */
-  if (!steer && !p.air) target = -sgn(p.h) * imin(absi(p.h) * 2, 8 * 16 + sinT * 96 / 4096);
-  p.w += clampi(target - p.w, -560, 560);
-  p.h = clampi(p.h + p.w * DT / 1000, -85 * 16, 85 * 16);
-  /* Friction: Coulomb mu * g * cos(slope), mu in Q12. */
-  int mu = 184;                                      /* waxed ski on groomed snow ~0.045 */
-  if (surf == 1) mu = 700;                           /* deep powder */
-  if (surf == 2) mu = 82;                            /* ice */
-  if (surf == 3) mu = 430;                           /* moguls */
-  int skid = absi(p.w) > carve + 160 ? clampi((absi(p.w) - carve) * 1200 / (carve + 400), 0, 1400) : 0;
-  if (p.plough && !p.tuck) skid += absi(p.h) > 55 * 16 ? 2600 : 1250;   /* hockey stop / snowplough */
-  if (p.air) { mu = 0; skid = 0; }
-  p.scrape = (skid / 8) + (surf == 2 ? 70 : 0) + (absi(p.w) > 40 * 16 ? 50 : 0);
-  int a_g = G * sinT / 4096 * icos(p.h) / 4096;
-  int a_f = (mu + skid) * G / 4096 * cosT / 4096;
-  int k = p.tuck ? 50000 : (p.plough ? 15000 : 20800);  /* drag: v^2 / k, cm/s^2 */
-  if (surf == 1) k = k * 2 / 3;
-  int a_d = (int)((int32_t)p.v * p.v / k);
-  p.va += (a_g - a_f - a_d) * DT;
-  p.v += p.va / 1000; p.va %= 1000;
-  if ((press & PRG32_BTN_B) && !p.air && p.v < 900 && g.now >= g.push_ready) {
-    p.v += 95; p.push_ms = (int)g.now + 280; g.push_ready = g.now + 260;
-    sfx(CH_CLICK, I_CLICK, 84, 150, -30); sfx(CH_WHOOSH, I_CLICK, 79, 120, 30);
+  int flying = p.air;
+  if (flying) fly(steer);
+  else { glide(press, steer, surf, on_kicker, hw); if (g.mode == CRASH) return; }
+  /* Move. The course is measured along its centreline: riding the inside of a
+   * bend is shorter by 1 - x/R, and the piste turns under the rider while the
+   * velocity keeps its direction. */
+  int phi0 = lerp16(c_phi, p.s), dk = lerp16(c_phi, p.s + 1000) - phi0;
+  int metric = clampi(4096 - (int)p.x * dk / 224, 2600, 6500);
+  int32_t vh = p.air ? p.vs : mq(p.vs, lerp16(c_cos, p.s));
+  vh = (vh >> 4) * 4096 / metric * 16;
+  p.sa += vh * DT;
+  p.xa += p.vx * DT;
+  int32_t s0 = p.s;
+  p.s += p.sa / 256000; p.sa %= 256000;
+  p.x += p.xa / 256000; p.xa %= 256000;
+  int d = lerp16(c_phi, p.s) - phi0;
+  if (d) {
+    int sd = isin(d);
+    int32_t a = p.vs + mq(p.vx, sd), b = p.vx - mq(p.vs, sd);
+    p.vs = a; p.vx = b; p.h -= d;
   }
-  if (p.v < 0) p.v = 0;
-  p.v = imin(p.v, 4600);
-  /* Move along the piste; the piste direction changes under the skier. */
-  int phi0 = lerp16(c_phi, p.s);
-  p.sa += (int32_t)p.v * icos(p.h) / 4096 * DT;
-  p.xa += (int32_t)p.v * isin(p.h) / 4096 * DT;
-  p.s += p.sa / 1000; p.sa %= 1000;
-  p.x += p.xa / 1000; p.xa %= 1000;
-  p.h -= lerp16(c_phi, p.s) - phi0;
-  /* Vertical: follow the ground, or fly a ballistic arc off crests/kickers. */
-  int32_t gnd = ground_at(p.s);
-  if (!p.air) {
-    int32_t ball = p.alt + (int32_t)p.vy * DT / 1000 - (int32_t)G * DT * DT / 2000000;
-    if (on_kicker >= 0 && p.v > 300) {
-      p.vy = (int)((gnd - p.alt) * 1000 / DT) + p.v * 1100 / 4096;
-      p.air = 1; p.alt = gnd + 2;
-      sfx(CH_WHOOSH, I_WHOOSH, 60, 200, 0);
-    } else if (ball > gnd + 6 && p.v > 900) {
-      p.air = 1; p.alt = ball; p.vy -= G * DT / 1000;
-    } else {
-      p.vy = (int)((gnd - p.alt) * 1000 / DT);
-      p.alt = gnd;
-      if (surf == 3 && p.v > 700 && (hash((uint32_t)(p.s / 240)) & 3) == 0) {   /* mogul bump */
-        p.vy += p.v / 10; p.air = p.v > 1500; p.alt += 2;
-        sfx(CH_THUD, I_THUD, 36 + (int)(rnd() % 6), 150, clampi((int)p.x / 80, -50, 50));
-      }
-    }
-  } else {
-    p.vy -= G * DT / 1000;
-    p.alt += (int32_t)p.vy * DT / 1000;
-    if (p.alt <= gnd) {
-      int vg = -(int)((int32_t)p.v * sinT / 4096);
-      int impact = vg - p.vy;
-      p.alt = gnd; p.air = 0;
-      p.vy = vg;
-      if (impact > 1150 || (impact > 650 && absi(p.h) > 38 * 16)) { crash(1); return; }
-      if (impact > 600) { p.v -= p.v / 6; toast("HARD LANDING"); }
-      sfx(CH_THUD, I_THUD, 30, clampi(120 + impact / 6, 120, 255), 0);
-    }
+  int va = (int)(p.vs >> 8), vb = (int)(p.vx >> 8);
+  p.v = isqrt((uint32_t)(va * va + vb * vb));
+  int gnd = ground_at(p.s);
+  if (!p.air) p.alt = gnd;
+  else if (flying && p.alt <= gnd) { land(gnd); if (g.mode == CRASH) return; }
+  /* The track pressed into the snow, a point every 80 cm. */
+  if (!p.air && (!trk_n || p.s - trk[(trk_n - 1) % TRK].s >= 80)) {
+    trk[trk_n % TRK].s = p.s; trk[trk_n % TRK].x = (int16_t)clampi((int)p.x, -32000, 32000);
+    trk[trk_n % TRK].w = (int16_t)(trk_n && p.s - trk[(trk_n - 1) % TRK].s < 250 ? 1 + imin(absi(p.slip) / 12 + (p.plough ? 24 : 0), 60) : 0);
+    if (++trk_n >= TRK * 64) trk_n -= TRK * 32;
   }
-  /* Off the piste: a gully wall banks the skier back toward the bed, losing
-   * speed as it climbs; beyond its top, or into the forest, it is a fall.
-   * Open snowfields (no forest on the map) are deep powder. */
+  /* Off the piste: up a gully wall (gravity is in glide()); beyond its top, or
+   * into the forest, it is a fall. Open snowfields are deep powder. */
   int side = sgn((int)p.x), env = env_at(p.s), out = absi((int)p.x) - hw;
   int wl = wall_of(env, side), fo = forest_of(env, side);
-  if (wl && out > WALL_FOOT && !p.air) {
-    int up = out - WALL_FOOT;
-    if (up > WALL_RUN[wl]) { crash(5); p.x = side * (hw - 300); return; }
-    p.h -= side * clampi(up / 10 + 8, 8, 60);              /* the bank turns the skis back */
-    p.v -= (int)((int32_t)p.v * up * WALL_H[wl] / WALL_RUN[wl] / 60000);
-    p.scrape += 60;
-  } else if (!wl && !p.air && fo && out > TREE_GAP + (fo == 1 ? 900 : 0)) { crash(2); p.x = side * (hw - 300); return; }
-  else if (!wl && !fo && out > 2600) { p.x = side * (hw + 2600); p.h -= side * 40; }
+  if (wl && out > WALL_FOOT + WALL_RUN[wl] && !p.air) { crash(5); p.x = side * (hw - 300); return; }
+  if (!wl && !p.air && fo && out > TREE_GAP + (fo == 1 ? 900 : 0)) { crash(2); p.x = side * (hw - 300); return; }
+  if (out > 2600) { p.x = side * (hw + 2600); if (p.vx * side > 0) p.vx = 0; if (!p.air) p.h -= side * 40; }
   for (int i = 0; i < nob; i++) {
     obj_t *o = &ob[i];
     int32_t ds = o->s - p.s;
@@ -683,28 +967,113 @@ static void physics_step(uint32_t in, uint32_t press) {
       }
       continue;
     }
-    int rad = o->type == OB_CAT ? 280 : (o->type == OB_BOARDER ? 110 : (o->type == OB_CANNON ? 70 : (o->type <= OB_KID ? 75 : 0)));
+    int rad = o->type == OB_CAT ? 280 : (o->type == OB_BOARDER || o->type == OB_SLED ? 110 : (o->type == OB_CANNON ? 70 : (o->type <= OB_RIDER ? 75 : 0)));
     if (!rad) continue;
-    if (absi((int)ds) < 90 && dx < rad && p.alt - ground_at(p.s) < 90) { crash(o->type == OB_CAT ? 3 : 4); return; }
-    if (ds < 0 && ds >= -(p.v * DT / 1000 + 2) && dx < rad + 160 && (o->type <= OB_BOARDER)) {
+    if (g.veh == V_BOB) rad += 25;
+    int reach = imax(90, (int)(p.s - s0) / 2 + 40);          /* half a step, so nobody is skipped at speed */
+    if (absi((int)ds) < reach && dx < rad && p.alt - gnd < 90) { crash(o->type == OB_CAT ? 3 : 4); return; }
+    if (ds < 0 && ds >= -((int)(p.s - s0) + 2) && dx < rad + 160 && o->type <= OB_BOARDER) {
       g.misses_near++; g.score += 150;
-      sfx(CH_WHOOSH, I_WHOOSH, 66, 190, clampi((o->x - (int)p.x) / 3, -60, 60));
+      sfx_pass(i, I_WHOOSH, 66, 190);
     }
   }
-  /* Animation pose. */
-  int lean = p.w / (16 * 22);
-  if (p.air) p.pose = SPR_AIR;
-  else if ((int)g.now < p.push_ms) p.pose = SPR_PUSH;
-  else if (p.plough && !p.tuck) p.pose = lean < 0 ? SPR_LEAN_L1 : (lean > 0 ? SPR_LEAN_R1 : SPR_PLOUGH);
-  else if (p.tuck) p.pose = lean < 0 ? SPR_TUCK_L : (lean > 0 ? SPR_TUCK_R : SPR_TUCK);
-  else if (lean <= -2) p.pose = SPR_LEAN_L2;
-  else if (lean == -1) p.pose = SPR_LEAN_L1;
-  else if (lean >= 2) p.pose = SPR_LEAN_R2;
-  else if (lean == 1) p.pose = SPR_LEAN_R1;
-  else p.pose = SPR_STRAIGHT;
+  pose();
   int kmh = p.v * 36 / 1000;
   if (kmh > g.top_kmh) g.top_kmh = kmh;
   g.score += p.v / 200;
+}
+
+/* ----------------------------------------------- records, ghosts, telemetry
+ * Console save slot 0 keeps the best times and settings; slots 1 to 6 the
+ * ghost of the best run on each piste. With a microSD card (ESP32-P4) each
+ * finished run is also written as RUN-<piste>-<vehicle>.CSV for a
+ * spreadsheet, and GHOST-<piste>.BIN can be copied between consoles. */
+static int ghost_ok(const ghost_t *t, int bytes, int course) {
+  return bytes >= (int)sizeof t->h && t->h.magic == GHOST_MAGIC && t->h.course == course && t->h.veh < NVEH && t->h.n >= 2 &&
+         t->h.n <= GHOST_MAX && bytes == (int)(sizeof t->h + t->h.n * sizeof t->pt[0]);
+}
+static void ghost_name(char *b, int course) { int n = scopy(b, "GHOST-"); n += scopy(b + n, PCODE[course]); scopy(b + n, ".BIN"); }
+static void ghost_load(int course) {
+  int n = prg32_save_read((uint32_t)(1 + course), &ghost, sizeof ghost);
+  int ok = ghost_ok(&ghost, n, course);
+  if (prg32_sd_available()) {                 /* a faster ghost from a friend's console? */
+    char name[16];
+    ghost_name(name, course);
+    int f = prg32_sd_open(name, PRG32_SD_READ);
+    if (f >= 0) {
+      uint32_t mine = ok ? ghost.h.ms : 0xffffffffu;
+      int got = 0, r;
+      while (got < (int)sizeof ghost && (r = prg32_sd_read(f, (uint8_t *)&trace + got, (uint32_t)((int)sizeof trace - got))) > 0) {
+        got += r;
+        if (prg32_sd_eof(f) == 1) break;
+      }
+      prg32_sd_close(f);
+      if (ghost_ok(&trace, got, course) && trace.h.ms < mine) { memcpy(&ghost, &trace, sizeof ghost); ok = 1; }
+    }
+  }
+  if (!ok) ghost.h.n = 0;
+}
+static void trace_sample(void) {
+  uint32_t n = trace.h.n;
+  if (n >= GHOST_MAX || g.run_ms < n * GHOST_MS) return;
+  trace.pt[n].s = (uint16_t)clampi((int)(p.s / 10), 0, 65535);
+  trace.pt[n].x = (int16_t)clampi((int)p.x, -32000, 32000);
+  trace.pt[n].frame = (uint8_t)p.pose;
+  trace.pt[n].kmh = (uint8_t)clampi(p.v * 36 / 1000, 0, 255);
+  trace.h.n++;
+}
+/* The ghost at the present run time. */
+static int ghost_at(int32_t *gs, int *gx, int *frame) {
+  int i = (int)(g.run_ms / GHOST_MS), f = (int)(g.run_ms % GHOST_MS);
+  if (!g.show_ghost || !ghost.h.n || i + 1 >= ghost.h.n) return 0;
+  const ghost_pt_t *a = &ghost.pt[i], *b = &ghost.pt[i + 1];
+  *gs = (int32_t)a->s * 10 + ((int32_t)b->s - a->s) * 10 * f / GHOST_MS;
+  *gx = a->x + (b->x - a->x) * f / GHOST_MS;
+  *frame = a->frame < SPR_FRAMES ? a->frame : 0;
+  return 1;
+}
+static void put_num(char *b, int *n, int v) {
+  char t[10]; int k = 0;
+  if (v < 0) { b[(*n)++] = '-'; v = -v; }
+  do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+  while (k) b[(*n)++] = t[--k];
+}
+static void telemetry_write(void) {
+  static char line[600];
+  if (!prg32_sd_available()) return;
+  char name[24];
+  int n = scopy(name, "RUN-"); n += scopy(name + n, PCODE[g.course]); name[n++] = '-'; n += scopy(name + n, VNAME[g.veh]); scopy(name + n, ".CSV");
+  int f = prg32_sd_open(name, PRG32_SD_WRITE);
+  if (f < 0) return;
+  n = scopy(line, "time_ms,distance_dm,lateral_cm,altitude_cm,speed_kmh\r\n");
+  for (int i = 0; i < trace.h.n; i++) {
+    const ghost_pt_t *q = &trace.pt[i];
+    put_num(line, &n, i * GHOST_MS); line[n++] = ',';
+    put_num(line, &n, q->s); line[n++] = ',';
+    put_num(line, &n, q->x); line[n++] = ',';
+    put_num(line, &n, ground_at((int32_t)q->s * 10)); line[n++] = ',';
+    put_num(line, &n, q->kmh); line[n++] = '\r'; line[n++] = '\n';
+    if (n > 540) { if (prg32_sd_write(f, line, (uint32_t)n) < 0) break; n = 0; }
+  }
+  if (n) prg32_sd_write(f, line, (uint32_t)n);
+  prg32_sd_close(f);
+}
+/* Pending saves, one flash write per call; a slot written less than a second
+ * ago answers BUSY and is tried again. Never called while riding. */
+static void save_flush(void) {
+  if (!g.save_todo || g.now < g.save_ms) return;
+  int bit = g.save_todo & -g.save_todo, r;
+  if (bit == 1) r = prg32_save_write(0, SAVE_SCHEMA, &rec, sizeof rec);
+  else r = prg32_save_write((uint32_t)(1 + g.course), SAVE_SCHEMA, &ghost, (uint32_t)(sizeof ghost.h + ghost.h.n * sizeof ghost.pt[0]));
+  if (r == PRG32_SAVE_ERR_BUSY) { g.save_ms = g.now + 300; return; }
+  g.save_todo &= ~bit;
+}
+static void records_load(void) {
+  prg32_save_info_t info;
+  if (prg32_save_info(0, &info) == 0 && info.schema == SAVE_SCHEMA && prg32_save_read(0, &rec, sizeof rec) == (int)sizeof rec &&
+      rec.course < NPISTE && rec.veh < NVEH && rec.cond < NCOND) return;
+  memset(&rec, 0, sizeof rec);
+  rec.assist = 1;
 }
 
 /* ------------------------------------------------------------- game flow */
@@ -715,24 +1084,62 @@ static void set_mode(int m) {
   else if (m == OVER) music_play(2);
   else audio_quiet();
 }
+static void set_cond(int c) { g.cond = c; make_palette(c); }
+/* Show piste g.course with the player's vehicle and weather behind the menu. */
+static void show_title(void) {
+  g.ai = 0; g.veh = g.sel_veh;
+  set_cond(g.sel_cond);
+  build_course(g.course); place_objects(g.course); reset_skier();
+}
 static void begin_run(int ai) {
   g.ai = ai;
+  if (ai) {                                    /* the demo tours vehicles and weather */
+    g.veh = g.demo % NVEH; set_cond(g.demo % NCOND); g.demo++;
+  } else {
+    g.veh = g.sel_veh; set_cond(g.sel_cond);
+    if (rec.course != g.course || rec.veh != g.veh || rec.cond != g.cond || rec.assist != g.assist) {
+      rec.course = (uint8_t)g.course; rec.veh = (uint8_t)g.veh; rec.cond = (uint8_t)g.cond; rec.assist = (uint8_t)g.assist;
+      g.save_todo |= 1;
+    }
+    ghost_load(g.course);
+  }
   build_course(g.course);
   place_objects(g.course);
   reset_skier();
+  memset(&trace.h, 0, sizeof trace.h);
   g.crashes = g.checks = g.misses_near = g.top_kmh = g.score = 0;
-  g.cam_yaw = 0; g.finished = 0; g.best_rank = 0;
-  g.limit_ms = (uint32_t)LIMIT_S[g.course] * 1000u;
+  g.cam_yaw = 0; g.finished = 0; g.best_rank = 0; g.record = 0;
+  g.limit_ms = (uint32_t)LIMIT_S[g.course][g.veh] * (g.cond == C_SNOW ? 1200u : 1000u);   /* fresh snow is slow */
   g.run_ms = 0; g.toast_until = 0; g.push_ready = 0;
   seed = hash(g.now) | 1u;
   if (ai) { g.mode = ATTRACT; g.mode_ms = g.now; g.attract_ms = 0; g.last_ms = g.now; }
-  else { set_mode(COUNT); g.last_ms = g.now; }
+  else {
+    set_mode(COUNT); g.last_ms = g.now;
+    /* The start beeps run on the audio engine's own clock, not on frames. */
+    uint32_t t = prg32_audio_clock_ms() + 20;
+    for (int i = 0; i < 4; i++) prg32_audio_note_at(t + (uint32_t)i * 1000u, CH_CLICK, I_CHIME, i == 3 ? 88 : 76, 200, i == 3 ? 500 : 120);
+  }
 }
 static void finish_run(void) {
   g.finished = 1;
   int left = (int)g.limit_ms - (int)g.run_ms;
   g.score += left / 10 + g.checks * 500 + g.top_kmh * 10;
+  uint32_t *best = &rec.best[g.course][g.veh];
+  trace.h.magic = GHOST_MAGIC; trace.h.ms = g.run_ms; trace.h.veh = (uint8_t)g.veh; trace.h.course = (uint8_t)g.course;
+  if (!*best || g.run_ms < *best) { g.record = 1; *best = g.run_ms; g.save_todo |= 1; }
   set_mode(WIN);
+  telemetry_write();
+  if (trace.h.n >= 2 && (!ghost.h.n || g.run_ms < ghost.h.ms)) {
+    memcpy(&ghost, &trace, sizeof ghost);
+    g.save_todo |= 2;
+    if (prg32_sd_available()) {
+      char name[16];
+      ghost_name(name, g.course);
+      int f = prg32_sd_open(name, PRG32_SD_WRITE);
+      if (f >= 0) { prg32_sd_write(f, &ghost, (uint32_t)(sizeof ghost.h + ghost.h.n * sizeof ghost.pt[0])); prg32_sd_close(f); }
+    }
+  }
+  g.save_ms = g.now + 400;                     /* after the first frames of the result screen */
 }
 
 /* ------------------------------------------------------------ multiplayer */
@@ -752,7 +1159,7 @@ static void multiplayer(uint32_t input) {
 }
 static int peer_on_course(const prg32_player_state_t *q) {
   int m = q->flags & 15;
-  return (q->sprite & 15) == (unsigned)g.course && (m == PLAY || m == CRASH || m == COUNT);
+  return g.mode != TITLE && (q->sprite & 15) == (unsigned)g.course && (m == PLAY || m == CRASH || m == COUNT);
 }
 static int race_rank(void) {
   if (!g.joined) return 0;
@@ -770,76 +1177,125 @@ static int race_rank(void) {
 
 /* ------------------------------------------------------------- the update */
 void skipass_madness_init(void) {
-  make_palette();
   make_sprites();
   memset(&g, 0, sizeof g);
   g.now = prg32_ticks_ms();
   prg32_audio_set_master_volume(160);
-  build_course(0);
-  place_objects(0);
-  reset_skier();
-  g.assist = 1;
+  /* Effects keep their own channel mix beside the tracker's, and where the
+   * engine has voices to spare (32 on the ESP32-P4) some are kept for them. */
+  prg32_audio_set_mix_mode(PRG32_AUDIO_MIX_PER_BUS);
+  g.voices = prg32_audio_voice_count();
+  if (g.voices >= 16) { prg32_audio_reserve_voices(0, 8); prg32_audio_reserve_voices(1, 8); }
+  g.whoosh = -1;
+  g.show_ghost = 1;
+  records_load();
+  g.course = rec.course; g.sel_veh = rec.veh; g.sel_cond = rec.cond; g.assist = rec.assist;
+  show_title();
   set_mode(TITLE);
+}
+/* Steering, -127..127: the analog stick sets how far the edges are tilted
+ * (squared response, small dead zone); digital directions steer fully. */
+static int read_steer(uint32_t in) {
+  int d = ((in & PRG32_BTN_RIGHT) ? 127 : 0) - ((in & PRG32_BTN_LEFT) ? 127 : 0);
+  if (!prg32_input_has_analog()) return d;
+  int a = clampi((int)prg32_input_axis_x(), -127, 127);
+  if (absi(a) < 14) return d;
+  if (d && sgn(d) == sgn(a) && absi(a) > 118) return d;
+  return a * (absi(a) + 40) / 167;
+}
+/* Keys typed on a keyboard: 1-6 piste, K/N/B vehicle, C weather on the
+ * title; Ctrl+R starts the run again and Ctrl+G shows or hides the ghost. */
+static void typed_keys(void) {
+  uint16_t key;
+  while ((key = prg32_read_key()) != 0) {
+    int c = key & PRG32_KEY_CHAR_MASK, ctrl = key & PRG32_KEY_MOD_CTRL;
+    if (c >= 'A' && c <= 'Z') c += 32;
+    if (ctrl) {
+      if (c == 'g') { g.show_ghost = !g.show_ghost; toast(g.show_ghost ? "GHOST ON" : "GHOST OFF"); }
+      if (c == 'r' && !g.ai && g.mode != TITLE && g.mode != ATTRACT) begin_run(0);
+    } else if (g.mode == TITLE && !(key & PRG32_KEY_MOD_ALT)) {
+      int before = g.course * 100 + g.sel_veh * 10 + g.sel_cond;
+      if (c >= '1' && c <= '6') g.course = c - '1';
+      if (c == 'k') g.sel_veh = V_SKI;
+      if (c == 'n') g.sel_veh = V_BOARD;
+      if (c == 'b') g.sel_veh = V_BOB;
+      if (c == 'c') g.sel_cond = (g.sel_cond + 1) % NCOND;
+      if (before != g.course * 100 + g.sel_veh * 10 + g.sel_cond) { show_title(); g.mode_ms = g.now; }
+    }
+  }
 }
 void skipass_madness_update(void) {
   g.now = prg32_ticks_ms();
   uint32_t in = prg32_input_read(), press = in & ~g.input_prev;
   g.input_prev = in;
+  typed_keys();
+  if (g.mode != PLAY && g.mode != CRASH && g.mode != COUNT) save_flush();
   if (g.mode == TITLE) {
-    int old = g.course;
-    if (press & (PRG32_BTN_LEFT | PRG32_BTN_UP)) g.course = (g.course + 5) % 6;
-    if (press & (PRG32_BTN_RIGHT | PRG32_BTN_DOWN)) g.course = (g.course + 1) % 6;
-    if (old != g.course) { build_course(g.course); place_objects(g.course); reset_skier(); g.mode_ms = g.now; sfx(CH_CLICK, I_CLICK, 76, 160, 0); }
-    if (press & PRG32_BTN_B) { g.assist = !g.assist; g.mode_ms = g.now; sfx(CH_CLICK, I_CLICK, g.assist ? 84 : 67, 170, 0); }
-    if (press & (PRG32_BTN_A | PRG32_BTN_START)) begin_run(0);
-    else if (g.now - g.mode_ms > 15000) begin_run(1);
+    int old = g.course * 100 + g.sel_veh * 10 + g.sel_cond;
+    if (!g.menu) {
+      if (press & (PRG32_BTN_LEFT | PRG32_BTN_UP)) g.course = (g.course + 5) % 6;
+      if (press & (PRG32_BTN_RIGHT | PRG32_BTN_DOWN)) g.course = (g.course + 1) % 6;
+    } else {
+      if (press & PRG32_BTN_LEFT) g.sel_veh = (g.sel_veh + NVEH - 1) % NVEH;
+      if (press & PRG32_BTN_RIGHT) g.sel_veh = (g.sel_veh + 1) % NVEH;
+      if (press & PRG32_BTN_UP) g.sel_cond = (g.sel_cond + NCOND - 1) % NCOND;
+      if (press & PRG32_BTN_DOWN) g.sel_cond = (g.sel_cond + 1) % NCOND;
+    }
+    if (old != g.course * 100 + g.sel_veh * 10 + g.sel_cond) { show_title(); g.mode_ms = g.now; sfx(CH_CLICK, I_CLICK, 76, 160, 0); }
+    if (press & PRG32_BTN_B) {
+      if (g.menu) g.menu = 0; else g.assist = !g.assist;
+      g.mode_ms = g.now; sfx(CH_CLICK, I_CLICK, g.assist ? 84 : 67, 170, 0);
+    }
+    if (press & (PRG32_BTN_A | PRG32_BTN_START)) {
+      if (g.menu) { g.menu = 0; begin_run(0); }
+      else { g.menu = 1; g.mode_ms = g.now; sfx(CH_CLICK, I_CLICK, 88, 170, 0); }
+    } else if (g.now - g.mode_ms > 15000) { g.menu = 0; begin_run(1); }
   } else if (g.mode == ATTRACT) {
-    if (press) { g.ai = 0; g.course = (g.course + 1) % 6; build_course(g.course); place_objects(g.course); reset_skier(); g.mode = TITLE; g.mode_ms = g.now; }
-    else {
+    int over = press != 0;
+    if (!over) {
       int steps = 0;
       while (g.now - g.last_ms >= DT && steps++ < 4) {
         g.last_ms += DT; g.attract_ms += DT;
         update_objects();
         uint32_t a = autopilot();
-        physics_step(a, a & ~g.input_prev);
-        if (g.mode == CRASH) { int hw = lerp16(c_hw, p.s); g.mode = ATTRACT; p.x = clampi((int)p.x, -hw + 300, hw - 300); p.h = 0; p.w = 0; }
+        physics_step(a, a, ap_steer);
+        if (g.mode == CRASH) { g.mode = ATTRACT; recover(); }
       }
       if (g.now - g.last_ms > 500) g.last_ms = g.now;
-      if (g.attract_ms > 45000 || p.s >= c_len) {
-        g.ai = 0; g.course = (g.course + 1) % 6; build_course(g.course); place_objects(g.course); reset_skier();
-        g.mode = TITLE; g.mode_ms = g.now;
-      }
+      over = g.attract_ms > 40000 || p.s >= c_len;
     }
+    if (over) { g.course = (g.course + 1) % 6; show_title(); g.mode = TITLE; g.mode_ms = g.now; }
   } else if (g.mode == COUNT) {
     int t = (int)(g.now - g.mode_ms);
-    int beat = t / 1000;
-    static int last_beat = -1;
-    if (t < 50) last_beat = -1;
-    if (beat != last_beat && beat <= 3) { last_beat = beat; sfx(CH_CLICK, I_CLICK, beat == 3 ? 84 : 72, 220, 0); }
-    if (press & PRG32_BTN_START) set_mode(TITLE);
-    else if (t >= 3000) { g.mode = PLAY; g.mode_ms = g.now; g.last_ms = g.now; toast(PNAME[g.course]); }
+    if (press & PRG32_BTN_START) { show_title(); set_mode(TITLE); return; }
+    if (t >= 3000) { g.mode = PLAY; g.mode_ms = g.now; g.last_ms = g.now; toast(PNAME[g.course]); }
   } else if (g.mode == PLAY) {
     uint32_t start_press = press & PRG32_BTN_START;
     int steps = 0;
+    press |= g.held_press; g.held_press = press;           /* a tap waits for the next physics step */
     while (g.now - g.last_ms >= DT && steps++ < 4 && g.mode == PLAY) {
       g.last_ms += DT; g.run_ms += DT;
       update_objects();
       uint32_t act = in;
-      if (g.assist && !(in & (PRG32_BTN_LEFT | PRG32_BTN_RIGHT))) {
-        act |= autopilot() & (PRG32_BTN_LEFT | PRG32_BTN_RIGHT);
-        if (ap_avoid) act &= ~PRG32_BTN_UP;   /* MAESTRO stands you up to dodge */
+      int steer = read_steer(in);
+      trace_sample();
+      if (g.assist && !steer && !p.air) {
+        autopilot();
+        steer = ap_steer;
+        if (ap_avoid) act &= ~PRG32_BTN_UP;   /* MAESTRO stands you up to dodge, */
+        if (ap_blocked) act |= PRG32_BTN_DOWN; /* and brakes when no line is clear */
       }
-      physics_step(act, press);
-      press = 0;
+      physics_step(act, press, steer);
+      press = g.held_press = 0;
       if (p.s >= c_len) { finish_run(); break; }
       if (g.run_ms >= g.limit_ms) { set_mode(OVER); break; }
     }
     if (g.now - g.last_ms > 500) g.last_ms = g.now;
     if (g.mode == PLAY) ski_audio();
-    if (start_press && g.mode == PLAY) { reset_skier(); set_mode(TITLE); }
+    if (start_press && g.mode == PLAY) { show_title(); set_mode(TITLE); }
   } else if (g.mode == CRASH) {
     int steps = 0;
-    while (g.now - g.last_ms >= DT && steps++ < 4) { g.last_ms += DT; g.run_ms += DT; update_objects(); }
+    while (g.now - g.last_ms >= DT && steps++ < 4) { g.last_ms += DT; g.run_ms += DT; update_objects(); trace_sample(); tumble(); }
     if (g.now - g.last_ms > 500) g.last_ms = g.now;
     if (g.run_ms >= g.limit_ms) set_mode(OVER);
     else if (g.now - g.mode_ms > 1600) {
@@ -849,7 +1305,7 @@ void skipass_madness_update(void) {
   } else if (g.mode == WIN || g.mode == OVER) {
     if (g.now - g.mode_ms > 800) {
       if (press & (PRG32_BTN_A | PRG32_BTN_START)) begin_run(0);
-      else if (press & PRG32_BTN_B) { g.ai = 0; reset_skier(); set_mode(TITLE); }
+      else if (press & PRG32_BTN_B) { show_title(); set_mode(TITLE); }
     }
   }
   multiplayer(in);
@@ -882,18 +1338,23 @@ static int32_t project(int32_t s, int32_t x, int32_t h, int *sx, int *sy) {
   return f;
 }
 static void setup_camera(void) {
-  int target = p.h * 6 / 10;
+  /* Look where the rider is going: the heading on the snow, the direction of
+   * flight in the air (the rider may be spinning). */
+  int dir = p.air ? iatan2((int)(p.vx >> 8), imax((int)(p.vs >> 8), 100)) : clampi(p.h, -85 * 16, 85 * 16);
+  int target = dir * 6 / 10;
   g.cam_yaw += (target - g.cam_yaw) / 4;
   int phi = lerp16(c_phi, p.s);
   cam.psi = phi + g.cam_yaw;
   cam.cs = icos(cam.psi); cam.sn = isin(cam.psi);
   int32_t u, v;
   world_at(p.s, p.x, &u, &v);
-  cam.u = u - (int32_t)CAM_BACK * cam.cs / 4096;
-  cam.v = v - (int32_t)CAM_BACK * cam.sn / 4096;
-  cam.s = p.s - (int32_t)CAM_BACK * icos(g.cam_yaw) / 4096;
+  cam.u = u - (int32_t)CAM_BK[g.veh] * cam.cs / 4096;
+  cam.v = v - (int32_t)CAM_BK[g.veh] * cam.sn / 4096;
+  cam.s = p.s - (int32_t)CAM_BK[g.veh] * icos(g.cam_yaw) / 4096;
   int32_t gnd = lerp32(c_alt, p.s);
-  cam.alt = lerp32(c_alt, cam.s) + CAM_H + (p.alt > gnd ? (p.alt - gnd) / 2 : 0);
+  cam.alt = lerp32(c_alt, cam.s) + CAM_HT[g.veh] + (p.alt > gnd ? (p.alt - gnd) / 2 : 0) + p.up / 2;
+  if (!p.air && p.v > 400 && g.mode != TITLE)     /* moguls, ice and speed shake the picture */
+    cam.alt += (int)(hash((uint32_t)p.s) % 9 - 4) * (p.surface == 3 ? 5 : (p.surface == 2 ? 2 : p.v / 900)) / 2;
   /* Pitch follows the average slope just ahead (60% of it), the slope
    * vanishing line moves down a little on steep pitches. */
   int sn = (lerp16(c_sin, p.s) + lerp16(c_sin, p.s + 1500) + lerp16(c_sin, p.s + 3000)) / 3;
@@ -919,6 +1380,28 @@ static void background(void) {
   box(0, yh - 36, W, 22, P_SKY2);
   box(0, yh - 14, W, 16, P_SKY3);
   box(0, yh + 2, W, H - yh - 2, P_VALLEY);
+  for (int i = 1; i < 4; i++) {        /* soften the bands of the sky */
+    int y = i == 1 ? yh - 56 : (i == 2 ? yh - 36 : yh - 14);
+    hline(0, W, y - 2, (uint8_t)(P_SKY0 + i)); hline(0, W, y + 1, (uint8_t)(P_SKY0 + i - 1));
+  }
+  if (g.cond == C_NIGHT)
+    for (int i = 0; i < 40; i++) {
+      uint32_t r = hash((uint32_t)i * 91u + 5u);
+      int x = (int)((r % 2304) - (unsigned)(cam.psi * 100 / 573) % 2304 + 2304) % 2304;
+      if (x < W) box(x, (int)((r >> 12) % 90u) + yh - 110, 1, 1, (r >> 24) & 3 ? P_FARSNOW : P_LIGHT);
+    }
+  if (g.cond != C_SNOW) {              /* the sun, or the moon, over the south-west */
+    int d = wrap180(225 * 16 - cam.psi), x = 160 + d * 100 / 573, r = g.cond == C_NIGHT ? 5 : 8;
+    int y = yh - (g.cond == C_CLEAR ? 64 : (g.cond == C_NIGHT ? 70 : 42));
+    uint8_t c = g.cond == C_NIGHT ? P_FARSNOW : P_LIGHT;
+    if (x > -20 && x < W + 20) for (int j = -r; j <= r; j++) { int w = isqrt((uint32_t)(r * r - j * j)); hline(x - w, x + w + 1, y + j, c); }
+  }
+  for (int i = 0; i < (g.cond == C_NIGHT ? 0 : 5); i++) {    /* flat winter clouds */
+    uint32_t r = hash((uint32_t)i * 37u + 11u);
+    int x = (int)(((r % 1800) + g.now / 900 + 3600 - (unsigned)((cam.psi % 5760 + 5760) * 100 / 573) % 1800) % 1800) - 200;
+    int y = yh - 50 - (int)((r >> 11) % 40u), w = 34 + (int)((r >> 18) % 50u);
+    box(x, y, w, 2, P_SKY3); box(x + w / 5, y - 2, w / 2, 2, P_SKY3); box(x + w / 4, y + 2, w, 1, P_SKY2);
+  }
   for (int col = 0; col < W; col += 4) {
     int deg = (cam.psi + (col - 160) * 573 / 100) / 16;
     int hf = ridge(RIDGE, deg);
@@ -999,7 +1482,7 @@ static void terrain(void) {
         int32_t sr = s + (sl_s[i - 1] - s) * t / 256;
         int lane = (int)(FOCAL * 450 / (fr > 1 ? fr : 1));
         int band = (int)((sr / 700) & 1);
-        terrain_row(y, X, hwp, pw, lane, band, fr > 14000);
+        terrain_row(y, X, hwp, pw, lane, band, fr > (g.cond == C_SNOW ? 6500 : 14000));
       }
       ymin = imax(y0, 0);
     } else if (i == 0 && y0 < ymin) {
@@ -1010,6 +1493,57 @@ static void terrain(void) {
       ymin = imax(y0, 0);
     }
     sl_occ[i] = (int16_t)ymin;
+  }
+}
+/* Lumps and ice crystals fixed to the snow near the camera: they stream past
+ * and make the speed visible. */
+static void snow_grain(void) {
+  int k0 = (int)(cam.s / 250) + 1;
+  for (int k = k0 + 15; k >= k0; k--) {
+    int hw = lerp16(c_hw, (int32_t)k * 250);
+    for (int j = 0; j < 4; j++) {
+      uint32_t r = hash((uint32_t)k * 4u + (uint32_t)j + 77u);
+      int x, y;
+      int32_t f = project((int32_t)k * 250 + (int32_t)(r % 250u), (int)p.x - 1000 + j * 500 + (int)((r >> 9) % 500u), 0, &x, &y);
+      if (!f || x < 0 || x >= W || absi((int)p.x - 1000 + j * 500) > hw) continue;
+      int w = clampi((int)(FOCAL * (int)(8 + (r >> 20) % 16u) / f), 1, 5);
+      box(x, y, w + 1, w > 3 ? 2 : 1, (r >> 26) & 1 ? P_MOGUL : P_EDGE);
+    }
+  }
+}
+/* The track behind the rider: two ski grooves, one board or two runner lines,
+ * widened to a scraped band where the vehicle skidded. */
+static void snow_tracks(void) {
+  int gauge = g.veh == V_SKI ? 13 : (g.veh == V_BOARD ? 0 : 27), thick = g.veh == V_BOARD ? 22 : (g.veh == V_SKI ? 8 : 6);
+  int n = imin(trk_n, TRK), last = trk_n - 1;
+  for (int side = -1; side <= (gauge ? 1 : -1); side += 2) {
+    int x1 = 0, y1 = 0, have = 0;
+    int32_t f1 = 0;
+    if (!p.air) { f1 = project(p.s, p.x + side * gauge, 0, &x1, &y1); have = f1 != 0; }
+    for (int i = 0; i < n - 1; i++) {
+      int a = (last - i) % TRK, x0, y0;
+      if (trk[a].s < cam.s + 100) break;
+      int32_t f0 = project(trk[a].s, trk[a].x + side * gauge, 0, &x0, &y0);
+      if (!f0) break;
+      if (have && y0 > y1) {
+        int w = clampi((int)(FOCAL * (thick + trk[a].w) / f0), 1, 24);
+        for (int y = imax(y1, 0); y < imin(y0, H); y++) box(x1 + (x0 - x1) * (y - y1) / (y0 - y1) - w / 2, y, w, 1, P_SHADOW);
+      }
+      x1 = x0; y1 = y0; have = trk[a].w != 0;       /* w 0 starts a new track after a jump */
+    }
+  }
+}
+/* Snowflakes in the air, streaming past the camera with the rider's speed. */
+static void snowfall(void) {
+  for (int i = 0; i < 70; i++) {
+    uint32_t r = hash((uint32_t)i * 7919u + 3u);
+    int z = 1500 - (int)(((uint32_t)(p.s % 1000000) + (r >> 7) % 1500u) % 1500u) + 70;
+    int X = (int)(r % 2400u) - 1200 + isin((int)(g.now / 2 + r % 5760u) % 5760) / 80;
+    int Y = (int)(((r >> 11) % 1100u + g.now / 9) % 1100u) - 700;
+    int x = 160 + X * FOCAL / z, y = cam.y0 + Y * FOCAL / z;
+    if (y < 12) continue;
+    int w = z < 260 ? 2 : 1;
+    box(x, y, w, w, WHITE);
   }
 }
 static int occlusion(int32_t s) {
@@ -1024,6 +1558,9 @@ static int occlusion(int32_t s) {
 /* Scalable scenery built from indexed rectangles. ppm16 = px per metre * 16. */
 static void tree(int x, int y, int ppm16, int hm) {
   int hp = ppm16 * hm / 16;
+  if (g.cond == C_SNOW && ppm16 < 40) {            /* lost in the falling snow */
+    if (hp > 2) { box(x - hp / 5, y - hp, hp * 2 / 5 + 1, hp, P_FORESTFAR); return; }
+  }
   if (hp < 3) { box(x, y - 2, 1, 2, P_TREE); return; }
   if (hp < 8) { box(x - hp / 4, y - hp, imax(1, hp / 2), hp, P_TREE); box(x - hp / 6, y - hp, imax(1, hp / 3), 1, WHITE); return; }
   int tw = imax(1, hp / 14);
@@ -1191,11 +1728,11 @@ static void wall_band(int i) {
       else rim = by1 > ty1 ? tx1 + (bx1 - tx1) * (yc - ty1) / (by1 - ty1) : bx1;
       int hgt = imin(stepy, yb - y);
       if (side < 0) {
-        inner = clampi(inner, 0, W); rim = clampi(rim, 0, inner);
+        inner = clampi(inner + 1, 0, W); rim = clampi(rim - 1, 0, inner);
         if (rim > 0 && yc < ty1) box(0, y, rim, hgt, top);
         if (inner > rim) box(rim, y, inner - rim, hgt, face);
       } else {
-        inner = clampi(inner, 0, W); rim = clampi(rim, inner, W);
+        inner = clampi(inner - 1, 0, W); rim = clampi(rim + 1, inner, W);
         if (rim < W && yc < ty1) box(rim, y, W - rim, hgt, top);
         if (rim > inner) box(inner, y, rim - inner, hgt, face);
       }
@@ -1206,7 +1743,7 @@ static void wall_band(int i) {
 typedef struct { int32_t f; int16_t x, y, ppm, clip; uint8_t kind, a; int16_t b; } dl_t;
 static dl_t dl[DL_MAX];
 static int ndl;
-enum { D_TREE = 100, D_POLE, D_PEER, D_PLAYER, D_WALL };
+enum { D_TREE = 100, D_POLE, D_PEER, D_PLAYER, D_WALL, D_GHOST };
 static void dl_add(int32_t f, int x, int y, int kind, int a, int b, int32_t s) {
   if (ndl >= DL_MAX || f <= 0) return;
   if (x < -400 || x > W + 400) return;
@@ -1217,7 +1754,7 @@ static void dl_add(int32_t f, int x, int y, int kind, int a, int b, int32_t s) {
 }
 static void gather(void) {
   ndl = 0;
-  int k0 = (int)(cam.s / STEP) + 1, k1 = imin((int)((cam.s + 40000) / STEP), c_total - 2);
+  int k0 = (int)(cam.s / STEP) + 1, k1 = imin((int)((cam.s + COND_VIEW[g.cond]) / STEP), c_total - 2);
   int diffc = DIFF_COL[DIFF[g.course]];
   for (int k = k1; k >= k0; k--) {
     int hw = c_hw[k];
@@ -1233,15 +1770,15 @@ static void gather(void) {
       int th = wl ? WALL_H[wl] : 0;
       if ((int)((h >> 10) % 100) < TREE_P[fo]) {
         f = project(s, side * (lat + (int)((h >> 3) % 300)), th, &x, &y);
-        dl_add(f, x, y, D_TREE, (uint8_t)(7 + (h >> 20) % 5), 0, s);
+        dl_add(f, x, y, D_TREE, (uint8_t)(7 + (h >> 20) % 5), wl, s);
       }
       if (fo >= 2 && k < (int)(cam.s / STEP) + 18 && ((h >> 14) & 1)) {
         f = project(s + 300, side * (lat + 550 + (int)((h >> 5) % 500)), th, &x, &y);
-        dl_add(f, x, y, D_TREE, (uint8_t)(8 + (h >> 22) % 4), 0, s + 300);
+        dl_add(f, x, y, D_TREE, (uint8_t)(8 + (h >> 22) % 4), 1, s + 300);
       }
       if (wl >= 2 && fo && ((h >> 16) & 3) == 0) {     /* a pine clinging to the gully side */
         f = project(s + 500, side * (hw + WALL_FOOT + WALL_RUN[wl] / 2), WALL_H[wl] / 2, &x, &y);
-        dl_add(f, x, y, D_TREE, (uint8_t)(5 + (h >> 24) % 3), 0, s + 500);
+        dl_add(f, x, y, D_TREE, (uint8_t)(5 + (h >> 24) % 3), 1, s + 500);
       }
       if (k % 2 == 0 && k < c_n) { f = project((int32_t)k * STEP, side * (hw + 40), 0, &x, &y); dl_add(f, x, y, D_POLE, (uint8_t)diffc, 0, (int32_t)k * STEP); }
     }
@@ -1252,7 +1789,7 @@ static void gather(void) {
       dl_add(sl_f[i - 1] + 1, 160, sl_y[i - 1], D_WALL, (uint8_t)i, 0, sl_s[i - 1]);
   for (int i = 0; i < nob; i++) {
     obj_t *o = &ob[i];
-    if (o->s < cam.s + 200 || o->s > cam.s + 40000) continue;
+    if (o->s < cam.s + 200 || o->s > cam.s + COND_VIEW[g.cond]) continue;
     int x, y;
     int32_t f = project(o->s, o->x, 0, &x, &y);
     if (o->type == OB_LIFT || o->type == OB_MOGULS || o->type == OB_ICE || o->type == OB_KICKER || o->type == OB_CHECK || o->type == OB_START || o->type == OB_FINISH) x = 160;
@@ -1264,15 +1801,21 @@ static void gather(void) {
       prg32_player_state_t q;
       if (prg32_multiplayer_get_peer(i, &q) != 0 || !peer_on_course(&q)) continue;
       int32_t s = (int32_t)q.y * 20;
-      if (s < cam.s + 200 || s > cam.s + 40000) continue;
+      if (s < cam.s + 200 || s > cam.s + COND_VIEW[g.cond]) continue;
       int x, y;
       int32_t f = project(s, q.x, 0, &x, &y);
       dl_add(f, x, y, D_PEER, (uint8_t)((q.sprite >> 4) % SPR_FRAMES), (int16_t)i, s);
     }
   }
+  int32_t gs; int gx, gf;
+  if ((g.mode == PLAY || g.mode == CRASH) && ghost_at(&gs, &gx, &gf) && gs > cam.s + 200 && gs < cam.s + COND_VIEW[g.cond]) {
+    int x, y;
+    int32_t f = project(gs, gx, 0, &x, &y);
+    dl_add(f, x, y, D_GHOST, (uint8_t)gf, 0, gs);
+  }
   if (g.mode != TITLE) {
     int x, y;
-    int32_t f = project(p.s, p.x, 0, &x, &y);
+    int32_t f = project(p.s, p.x, p.up, &x, &y);
     dl_add(f, x, y, D_PLAYER, 0, 0, p.s);
   }
   for (int i = 1; i < ndl; i++) {   /* far to near */
@@ -1286,10 +1829,15 @@ static void draw_items(void) {
   for (int i = 0; i < ndl; i++) {
     dl_t *e = &dl[i];
     clip_y = e->clip;
-    if (e->y - 2 > clip_y && e->kind != D_WALL && e->kind != OB_LIFT && e->kind != OB_CHECK && e->kind != OB_FINISH && e->kind != OB_START) continue;
+    if (e->y - 2 > clip_y && e->kind != D_PLAYER && e->kind != D_WALL && e->kind != OB_LIFT && e->kind != OB_CHECK && e->kind != OB_FINISH && e->kind != OB_START) continue;
     obj_t *o = &ob[e->b];
     switch (e->kind) {
-      case D_TREE: tree(e->x, e->y, e->ppm, e->a); break;
+      case D_TREE: {
+        if (g.cond != C_SNOW && g.cond != C_NIGHT && e->x < 150 && e->ppm > 24 && !e->b)   /* the low sun throws it across the snow */
+          for (int j = 0, hp = e->ppm * e->a / 16; j < 4; j++) box(e->x + hp * j / 4, e->y + j * hp / 26 - 1, hp / 4 + 1, imax(1, hp * (5 - j) / 60), P_SHADOW);
+        tree(e->x, e->y, e->ppm, e->a);
+        break;
+      }
       case D_WALL: wall_band(e->a); break;
       case D_POLE: pole(e->x, e->y, e->ppm, e->a); break;
       case D_PEER: {
@@ -1299,6 +1847,9 @@ static void draw_items(void) {
         if (e->ppm > 300 && y - 44 > 0) txt(x - 12, y - 44, "NET", YELLOW, CI(0, 2, 0));
         break;
       }
+      case D_GHOST:
+        if (e->ppm < 1400 && (e->ppm < 260 || ((g.now / 33) & 1))) draw_person(e->x, e->y, e->ppm, e->a, PAL_GHOST, clip_y, 100);   /* flickers: see-through */
+        break;
       case D_PLAYER: {
         int gx = e->x, gy = e->y;
         int air = (int)(p.alt - ground_at(p.s));
@@ -1306,12 +1857,17 @@ static void draw_items(void) {
         int sw = e->ppm / 14;
         box(gx - sw / 2, gy - 2, sw, 3, P_SHADOW);
         clip_y = H;
-        int frame = g.mode == CRASH ? SPR_FALLEN : p.pose;
-        if (p.scrape > 60 && g.mode == PLAY && !p.air)
-          for (int k = 0; k < 6; k++) {
+        int frame = g.mode == CRASH ? VBASE[g.veh] + SPR_FALLEN : p.pose;
+        if (p.scrape > 50 && (g.mode == PLAY || g.mode == ATTRACT) && !p.air) {
+          /* Snow thrown by the edges to the outside of the turn, or by the brake to both sides. */
+          int nsp = clampi(p.scrape / 12, 4, 18), reach = 8 + clampi(p.v / 130, 0, 18);
+          for (int k = 0; k < nsp; k++) {
             uint32_t r = hash(g.now / 33 + (uint32_t)k * 31);
-            box(gx - sgn(p.w) * (int)(r % 18) - 2, gy - (int)((r >> 8) % 10), 2, 2, WHITE);
+            int dirx = p.plough && absi(p.slip) < 100 ? ((k & 1) ? 1 : -1) : (p.slip ? sgn(p.slip) : -sgn(p.lat));
+            int d = (int)(r % (unsigned)reach), z = 1 + (int)((r >> 9) & 1);
+            box(gx + dirx * (4 + d), gy - (int)((r >> 12) % (unsigned)(3 + d / 2 + p.scrape / 40)), z + 1, z, (r >> 20) & 3 ? P_POWDER : P_MOGUL);
           }
+        }
         draw_person(gx, ay + 1, e->ppm, frame, PAL_PLAYER, H, 100);
         if (g.mode == CRASH) for (int k = 0; k < 10; k++) {
           uint32_t r = hash((uint32_t)k * 77 + (g.now - g.mode_ms) / 60);
@@ -1320,11 +1876,12 @@ static void draw_items(void) {
         }
         break;
       }
-      case OB_TOURIST: case OB_KID: {
-        int dir = isin(o->phase + 1440);
-        int frame = dir > 1500 ? SPR_LEAN_R1 : (dir < -1500 ? SPR_LEAN_L1 : SPR_PLOUGH);
+      case OB_TOURIST: case OB_KID: case OB_RIDER: case OB_SLED: {
+        int dir = isin(o->phase + 1440), brd = o->type == OB_RIDER ? SPR_BRD_STRAIGHT : 0;
+        int frame = dir > 1500 ? SPR_LEAN_R1 : (dir < -1500 ? SPR_LEAN_L1 : (brd ? SPR_STRAIGHT : SPR_PLOUGH));
+        if (o->type == OB_SLED) frame = SPR_BOB_STRAIGHT;
         box(e->x - e->ppm / 40, e->y - 1, e->ppm / 20 + 1, 2, P_SHADOW);
-        draw_person(e->x, e->y, e->ppm, frame, o->pal, clip_y, o->type == OB_KID ? 60 : 100);
+        draw_person(e->x, e->y, e->ppm, frame + brd, o->pal, clip_y, o->type == OB_KID ? 60 : 100);
         break;
       }
       case OB_BOARDER: draw_person(e->x, e->y, e->ppm, SPR_BOARDER, o->pal, clip_y, 100); break;
@@ -1347,12 +1904,31 @@ static void draw_items(void) {
   clip_y = H;
 }
 
-static void scene(void) {
+static void scene_now(void) {
   setup_camera();
   background();
   terrain();
+  snow_grain();
+  if (g.mode != TITLE) snow_tracks();
   gather();
   draw_items();
+  if (g.cond == C_SNOW) snowfall();
+}
+/* The physics runs in 33 ms steps, the picture whenever the console is ready
+ * (about 60 ms on an HDMI ESP32-P4): draw the rider where the time since the
+ * last step has taken them, so the slope flows evenly at any frame rate. */
+static void scene(void) {
+  int32_t s = p.s, x = p.x, alt = p.alt;
+  if (g.mode == PLAY || g.mode == ATTRACT) {
+    int ms = clampi((int)(g.now - g.last_ms), 0, DT);
+    int32_t vh = p.air ? p.vs : mq(p.vs, lerp16(c_cos, p.s));
+    p.s = s + (vh >> 8) * ms / 1000;
+    if (p.s >= c_len) p.s = s;
+    p.x = x + (p.vx >> 8) * ms / 1000;
+    p.alt = p.air ? alt + p.vy * ms / 1000 : alt + ground_at(p.s) - ground_at(s);
+  }
+  scene_now();
+  p.s = s; p.x = x; p.alt = alt;
 }
 
 /* -------------------------------------------------------------------- HUD */
@@ -1374,6 +1950,8 @@ static void profile_panel(int x0, int y0) {
       box(x0 + 5 + qi, y0 + 29 - prof[qi], 3, 3, CI(0, 5, 1));
     }
   }
+  int32_t gs; int gx, gf;
+  if (ghost_at(&gs, &gx, &gf)) { int q = clampi((int)(gs * 63 / (c_len ? c_len : 1)), 0, 63); box(x0 + 5 + q, y0 + 29 - prof[q], 3, 3, WHITE); }
   char b[8];
   num(b, (int)(p.alt / 100), 4);
   b[4] = ' '; b[5] = 'M'; b[6] = 0;
@@ -1391,13 +1969,19 @@ static void hud(void) {
   uint8_t tc = left < 10000 && ((g.now / 250) & 1) ? REDC : YELLOW;
   txt(W - 8 * 6 - 4, 2, b, tc, HUDC);
   txt(W - 8 * 6 - 4 - 40, 2, "PASS", CI(3, 3, 5), HUDC);
-  /* speed */
-  box(2, 172, 92, 26, HUDC);
+  /* speed, load and gradient */
+  box(2, 172, 140, 26, HUDC);
   num(b, p.v * 36 / 1000, 3);
   big(6, 177, b, 2, YELLOW, 0);
   txt(48, 176, "KM/H", WHITE, HUDC);
-  const char *st = p.air ? "AIR" : (p.surface == 2 ? "ICE" : (p.surface == 1 ? "POWDER" : (p.surface == 3 ? "MOGULS" : (p.tuck ? "TUCK" : (p.plough ? "BRAKE" : "")))));
+  const char *st = p.air ? "AIR" : (p.surface == 2 ? "ICE" : (p.surface == 1 ? "POWDER" : (p.surface == 3 ? "MOGUL" : (absi(p.slip) > 150 ? "SKID" : (p.plough ? "BRAKE" : (p.tuck ? "TUCK" : ""))))));
   txt(48, 187, st, CYAN, HUDC);
+  int g10 = clampi(p.load * 10 / G, 0, 99);
+  b[0] = (char)('0' + g10 / 10); b[1] = '.'; b[2] = (char)('0' + g10 % 10); b[3] = 'G'; b[4] = 0;
+  txt(102, 176, b, g10 >= 14 ? ORANGE : WHITE, HUDC);
+  int slope = lerp16(c_sin, p.s) * 100 / imax(lerp16(c_cos, p.s), 1);
+  b[0] = '-'; num(b + 1, clampi(slope, 0, 99), 2); b[3] = '%'; b[4] = 0;
+  txt(102, 187, b, CI(3, 4, 5), HUDC);
   profile_panel(242, 164);
   if (g.joined) {
     box(242, 151, 76, 11, HUDC);
@@ -1407,6 +1991,19 @@ static void hud(void) {
     txt(246, 153, "NET", CI(0, 5, 1), HUDC);
     txt(278, 153, b, WHITE, HUDC);
   }
+  if (g.mode == PLAY && g.show_ghost && ghost.h.n && trace.h.n) {
+    /* Seconds ahead of (green) or behind (red) the best run at this distance. */
+    static int gi;
+    if (trace.h.n < 3 || gi >= ghost.h.n) gi = 0;
+    while (gi + 1 < ghost.h.n && (int32_t)ghost.pt[gi + 1].s * 10 <= p.s) gi++;
+    while (gi > 0 && (int32_t)ghost.pt[gi].s * 10 > p.s) gi--;
+    int df = 0;
+    if (gi + 1 < ghost.h.n) { int span = ghost.pt[gi + 1].s - ghost.pt[gi].s; if (span > 0) df = ((int)(p.s / 10) - ghost.pt[gi].s) * GHOST_MS / span; }
+    int d = (int)g.run_ms - (gi * GHOST_MS + df), t = imin(absi(d) / 100, 999);
+    b[0] = d > 0 ? '+' : '-'; num(b + 1, t / 10, 2); b[3] = '.'; b[4] = (char)('0' + t % 10); b[5] = 0;
+    box(270, 13, 48, 11, HUDC);
+    txt(274, 14, b, d > 0 ? CI(5, 2, 1) : CI(0, 5, 1), HUDC);
+  }
   if (g.now < g.toast_until) {
     int tw = slen(g.toast) * 8;
     box((W - tw) / 2 - 4, 16, tw + 8, 12, HUDC);
@@ -1414,11 +2011,41 @@ static void hud(void) {
   }
 }
 
+static void vehicle_menu(void) {
+  static const char trait[NVEH][2][12] = {{"SHARP EDGES", "TUCK, POLES"}, {"POWDER KING", "SPINS, HOPS"}, {"HEAVY, FAST", "WILD SKIDS"}};
+  char b[24];
+  box(14, 40, 292, 132, HUDC);
+  int n = scopy(b, PCODE[g.course]); b[n++] = ' '; scopy(b + n, PNAME[g.course]);
+  txt_c(44, b, CYAN, HUDC);
+  for (int v = 0; v < NVEH; v++) {
+    int x = 20 + v * 95, on = v == g.sel_veh;
+    uint8_t bg = on ? CI(0, 1, 3) : CI(0, 0, 2);
+    if (on) box(x - 2, 55, 94, 77, YELLOW);
+    box(x, 57, 90, 73, bg);
+    box(x + 4, 85, 82, 11, P_PIST_B);
+    static const uint8_t cycle[4] = {SPR_STRAIGHT, SPR_LEAN_L1, SPR_STRAIGHT, SPR_LEAN_R1};
+    spr_l.palette = pals[PAL_PLAYER];
+    prg32_sprite_draw_indexed(x + 33, 61, &spr_l, (uint32_t)(VBASE[v] + (on ? cycle[(g.now / 300) & 3] : 0)));
+    txt(x + (90 - slen(VNAME[v]) * 8) / 2, 98, VNAME[v], on ? YELLOW : WHITE, bg);
+    txt(x + 1, 109, trait[v][0], CI(3, 4, 5), bg);
+    txt(x + 1, 119, trait[v][1], CI(3, 4, 5), bg);
+  }
+  txt(22, 137, "SNOW", GREY, HUDC);
+  txt(62, 137, CNAME[g.sel_cond], CYAN, HUDC);
+  txt(174, 137, CTEMP[g.sel_cond], WHITE, HUDC);
+  txt(222, 137, "BEST", GREY, HUDC);
+  uint32_t best = rec.best[g.course][g.sel_veh];
+  if (best) fmt_time(b, (int)best); else scopy(b, "-:--.-");
+  txt(258, 137, b, YELLOW, HUDC);
+  txt_c(150, "LEFT/RIGHT RIDE  UP/DOWN SNOW", WHITE, HUDC);
+  txt_c(161, "A START    B BACK", WHITE, HUDC);
+}
 static void title_screen(void) {
   p.s = 1200; p.x = 0; p.h = 0; p.alt = ground_at(p.s);
   scene();
   big_c(6, "SKIPASS MADNESS", 2, WHITE, CI(0, 0, 2));
   txt_c(24, "AFTER CHRISTMAS", YELLOW, CI(0, 0, 2));
+  if (g.menu) { vehicle_menu(); return; }
   box(14, 40, 292, 106, HUDC);
   txt_c(44, "ROCCARASO - ALTO SANGRO", CYAN, HUDC);
   for (int i = 0; i < 6; i++) {
@@ -1435,11 +2062,11 @@ static void title_screen(void) {
     txt(214, y, b, CI(3, 4, 5), bg);
   }
   box(14, 150, 292, 22, HUDC);
-  txt_c(152, "LEFT/RIGHT PISTE   A SKI!", WHITE, HUDC);
+  txt_c(152, "UP/DOWN PISTE   A CHOOSE RIDE", WHITE, HUDC);
   txt(18, 132, g.assist ? "B: MAESTRO ASSIST ON " : "B: MAESTRO ASSIST OFF", g.assist ? CI(0, 5, 1) : GREY, HUDC);
   if (g.joined) {
     char b[32]; int n = scopy(b, "NET ROOM: ");
-    b[n] = (char)('0' + g.peers_online + 1); scopy(b + n + 1, " SKIERS ONLINE");
+    b[n] = (char)('0' + g.peers_online + 1); scopy(b + n + 1, " RIDERS ONLINE");
     txt_c(162, b, CI(0, 5, 1), HUDC);
   } else txt_c(162, "SOLO - NETWORK OFFLINE", CI(3, 3, 3), HUDC);
   if ((g.now / 600) & 1) txt_c(184, "PRESS A OR START", YELLOW, CI(0, 0, 2));
@@ -1456,6 +2083,8 @@ static void results(int win) {
     fmt_time(t, (int)g.run_ms);
     n = scopy(b, "TIME     "); scopy(b + n, t);
     txt(64, 80, b, WHITE, HUDC);
+    if (g.record) txt(192, 80, "NEW RECORD!", (g.now / 250) & 1 ? YELLOW : ORANGE, HUDC);
+    else { fmt_time(t, (int)rec.best[g.course][g.veh]); n = scopy(b, "BEST "); scopy(b + n, t); txt(184, 80, b, CI(3, 4, 5), HUDC); }
   } else {
     txt_c(66, "THE MOUNTAIN WINS", CYAN, HUDC);
     int togo = (int)((c_len - p.s) / 100);
@@ -1481,7 +2110,7 @@ void skipass_madness_draw(void) {
   if (g.mode == ATTRACT) {
     hud();
     box(70, 40, 180, 22, HUDC);
-    txt_c(44, "DEMO - ROCCARASO", YELLOW, HUDC);
+    { char b[24]; int n = scopy(b, "DEMO - "); scopy(b + n, VNAME[g.veh]); txt_c(44, b, YELLOW, HUDC); }
     if ((g.now / 500) & 1) txt_c(53, "PRESS ANY BUTTON", WHITE, HUDC);
     return;
   }
@@ -1492,9 +2121,10 @@ void skipass_madness_draw(void) {
     if (t < 3) { b[0] = (char)('3' - t); b[1] = 0; } else scopy(b, "VIA!");
     big_c(52, b, 5, YELLOW, BLACK);
     txt_c(100, PNAME[g.course], WHITE, HUDC);
+    txt_c(112, VNAME[g.veh], CYAN, HUDC);
   } else if (g.mode == CRASH) {
-    static const char why[6][12] = {"WIPEOUT!", "BAD LANDING", "INTO TREES!", "SNOWCAT!", "COLLISION!", "GULLY WALL!"};
-    int w = clampi(g.crash_reason, 0, 5);
+    static const char why[8][14] = {"WIPEOUT!", "BAD LANDING", "INTO TREES!", "SNOWCAT!", "COLLISION!", "GULLY WALL!", "CAUGHT EDGE!", "OVERTURNED!"};
+    int w = clampi(g.crash_reason == 1 && g.veh == V_BOB ? 7 : g.crash_reason, 0, 7);
     box(80, 64, 160, 20, HUDC);
     txt_c(70, why[w], ORANGE, HUDC);
   } else if (g.mode == WIN) results(1);

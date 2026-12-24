@@ -8,8 +8,8 @@ instrument descriptors and tracker events.
 * Instruments 0-7 play the stereo tracker music. Instrument == channel.
   Pads are split hard left/right, the lead sits left of centre, the counter
   melody and arpeggio to the right, bass and kick in the centre.
-* Instruments 8-15 are the in-game effects (ski hiss, wind, carving scrape,
-  chime, thud, crash, pole click, whoosh); game.c plays them on channels 0-7
+* Instruments 8-17 are the in-game effects (ski hiss, wind, carving scrape,
+  chime, thud, crash, pole click, whoosh, snowboard hum, bob rumble); game.c plays them on channels 0-7
   only while the tracker is stopped.
 
 Tracks (music only on these screens, never while skiing):
@@ -51,6 +51,8 @@ INSTRUMENTS = [
     inst(sid(NOISE, 8, 9, 0), 255, 0, 0, 90, 0, 70),       # 13 crash
     inst(sid(PULSE, 2, 15, 0), 255, 0, 0, 10, 0, 10),      # 14 pole click / menu blip
     inst(sid(NOISE, 8, 7, 3), 255, 0, 8, 70, 0, 50),       # 15 whoosh (jump, near miss)
+    inst(sid(NOISE, 8, 7, 1), 255, 0, 14, 0, 255, 45),     # 16 snowboard base hum (held)
+    inst(sid(NOISE, 8, 4, 3), 255, 0, 10, 0, 255, 60),     # 17 bob hull rumble (held, resonant)
 ]
 
 MUSIC_GAIN = 3.0   # headroom against clipping in captured QEMU PCM

@@ -14,6 +14,14 @@
 #define PRG32_BTN_A (1u << 4)
 #define PRG32_BTN_B (1u << 5)
 #define PRG32_BTN_START (1u << 6)
+#define PRG32_KEY_CHAR_MASK 0x00FFu
+#define PRG32_KEY_MOD_CTRL 0x0100u
+#define PRG32_KEY_MOD_ALT 0x0200u
+#define PRG32_AUDIO_MIX_PER_BUS 1
+#define PRG32_SAVE_ERR_NOT_FOUND (-2)
+#define PRG32_SAVE_ERR_BUSY (-8)
+#define PRG32_SD_READ 0u
+#define PRG32_SD_WRITE 1u
 #define PRG32_SPRITE_BPP_4 4
 #define PRG32_MP_FLAG_ENABLE (1u << 0)
 
@@ -32,7 +40,28 @@ typedef struct {
   uint32_t input, frame, last_seen_ms;
 } prg32_player_state_t;
 
+typedef struct { uint32_t size, schema, sequence, timestamp; } prg32_save_info_t;
+
 uint32_t prg32_ticks_ms(void);
+int32_t prg32_input_axis_x(void);
+int prg32_input_has_analog(void);
+uint16_t prg32_read_key(void);
+int prg32_save_write(uint32_t slot, uint32_t schema, const void *data, uint32_t size);
+int prg32_save_read(uint32_t slot, void *buffer, uint32_t capacity);
+int prg32_save_info(uint32_t slot, prg32_save_info_t *info);
+int prg32_sd_available(void);
+int prg32_sd_open(const char *name, uint32_t mode);
+int prg32_sd_read(int handle, void *buffer, uint32_t size);
+int prg32_sd_eof(int handle);
+int prg32_sd_write(int handle, const void *data, uint32_t size);
+int prg32_sd_close(int handle);
+int prg32_audio_set_mix_mode(uint8_t mode);
+uint8_t prg32_audio_voice_count(void);
+int prg32_audio_reserve_voices(uint8_t bus, uint8_t count);
+uint32_t prg32_audio_clock_ms(void);
+int prg32_audio_note_at(uint32_t at_ms, uint8_t ch, uint8_t inst, uint8_t note, uint8_t vol, uint32_t dur);
+int prg32_audio_note_handle(uint8_t ch, uint8_t inst, uint8_t note, uint8_t vol, uint32_t dur);
+int prg32_audio_voice_set_pan(int handle, int8_t pan);
 uint32_t prg32_input_read(void);
 void prg32_gfx_rect_indexed(int x, int y, int w, int h, uint8_t index);
 void prg32_gfx_text8(int x, int y, const char *s, uint16_t fg, uint16_t bg);

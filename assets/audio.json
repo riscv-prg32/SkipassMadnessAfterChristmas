@@ -144,6 +144,24 @@
    "decay": 70,
    "sustain": 0,
    "release": 50
+  },
+  {
+   "sample_id": 34275,
+   "default_volume": 255,
+   "default_pan": 0,
+   "attack": 14,
+   "decay": 0,
+   "sustain": 255,
+   "release": 45
+  },
+  {
+   "sample_id": 36131,
+   "default_volume": 255,
+   "default_pan": 0,
+   "attack": 10,
+   "decay": 0,
+   "sustain": 255,
+   "release": 60
   }
  ],
  "tracks": [

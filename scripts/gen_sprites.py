@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the 4-bit indexed sprite sheet used by Skipass Madness.
 
-All sprites are original and drawn procedurally here from a small rear-view
+Skiers, snowboarders, bobs and the seated snowboarder.  All sprites are original and drawn procedurally here from a small rear-view
 skeleton (the camera sits behind and above the skier).  The script writes
 ``sprites.h`` with packed 4 bpp pixel data in three levels of detail:
 
@@ -31,6 +31,8 @@ W, H = 24, 32
 T, OUT, JK, JKS, TR, TRL, HL, GS, SKI, POLE, DARK, WHITE, HLS, PUFF = range(14)
 
 # Frame order is the ABI between this script and game.c (SPR_* constants).
+# Skis, snowboard and bob keep the same order for the first ten poses, so
+# game.c finds a pose of any vehicle by adding the vehicle's first frame.
 FRAMES = [
     ("straight", dict(lean=0)),
     ("lean_l1", dict(lean=-1)),
@@ -44,6 +46,36 @@ FRAMES = [
     ("air", dict(lean=0, air=True)),
     ("fallen", dict(fallen=True)),
     ("push", dict(lean=0, push=True)),
+    ("side_r", dict(kind="side", side=1)),
+    ("front", dict(kind="front")),
+    ("side_l", dict(kind="side", side=-1)),
+    ("brd_straight", dict(kind="board")),
+    ("brd_l1", dict(kind="board", lean=-1)),
+    ("brd_l2", dict(kind="board", lean=-2)),
+    ("brd_r1", dict(kind="board", lean=1)),
+    ("brd_r2", dict(kind="board", lean=2)),
+    ("brd_tuck", dict(kind="board", tuck=True)),
+    ("brd_tuck_l", dict(kind="board", lean=-1, tuck=True)),
+    ("brd_tuck_r", dict(kind="board", lean=1, tuck=True)),
+    ("brd_brake", dict(kind="board", brake=True)),
+    ("brd_air", dict(kind="board", air=True)),
+    ("brd_fallen", dict(kind="board", fallen=True)),
+    ("brd_push", dict(kind="board", push=True)),
+    ("brd_side_r", dict(kind="boardside", side=1)),
+    ("brd_front", dict(kind="boardside", side=0)),
+    ("brd_side_l", dict(kind="boardside", side=-1)),
+    ("bob_straight", dict(kind="bob")),
+    ("bob_l1", dict(kind="bob", lean=-1)),
+    ("bob_l2", dict(kind="bob", lean=-2)),
+    ("bob_r1", dict(kind="bob", lean=1)),
+    ("bob_r2", dict(kind="bob", lean=2)),
+    ("bob_tuck", dict(kind="bob", tuck=True)),
+    ("bob_tuck_l", dict(kind="bob", lean=-1, tuck=True)),
+    ("bob_tuck_r", dict(kind="bob", lean=1, tuck=True)),
+    ("bob_brake", dict(kind="bob", brake=True)),
+    ("bob_air", dict(kind="bob", air=True)),
+    ("bob_fallen", dict(kind="bob", fallen=True)),
+    ("bob_push", dict(kind="bob", push=True)),
     ("boarder", dict(boarder=True)),
 ]
 
@@ -164,6 +196,180 @@ def skier(lean=0, tuck=False, plough=False, air=False, fallen=False, push=False,
     return finish(img, poles)
 
 
+def helmet(d, hx, hy, look=0):
+    """Helmet seen from behind (look 0), in profile (+-1) or from the front (2)."""
+    d.ellipse([hx - 3, hy, hx + 3, hy + 6], fill=HL)
+    if look == 0:
+        d.line([(hx - 2, hy + 5), (hx + 2, hy + 5)], fill=HLS)
+        d.line([(hx - 3, hy + 3), (hx + 3, hy + 3)], fill=GS)
+    elif look == 2:
+        d.rectangle([hx - 2, hy + 2, hx + 2, hy + 4], fill=DARK)
+        d.line([(hx - 2, hy + 2), (hx + 2, hy + 2)], fill=GS)
+        d.line([(hx - 1, hy + 5), (hx + 1, hy + 5)], fill=WHITE)
+    else:
+        d.line([(hx - 2 * look, hy + 3), (hx + look, hy + 3)], fill=GS)
+        d.rectangle([min(hx + look * 2, hx + look * 3), hy + 2, max(hx + look * 2, hx + look * 3), hy + 4], fill=DARK)
+
+
+def board(lean=0, tuck=False, brake=False, air=False, fallen=False, push=False):
+    """Snowboarder from behind, regular stance: left foot in front, chest to
+    the right. Right is the toe edge (hips over the snow in front of the
+    board), left the heel edge (sitting back)."""
+    img = Image.new("P", (W, H), T)
+    d = ImageDraw.Draw(img)
+    if fallen:
+        d.ellipse([0, 21, 23, 31], fill=PUFF)
+        d.polygon([(12, 14), (15, 13), (21, 27), (18, 29)], fill=SKI)
+        d.polygon([(4, 20), (13, 18), (15, 24), (5, 26)], fill=JK)
+        d.polygon([(5, 24), (14, 22), (15, 24), (5, 26)], fill=JKS)
+        capsule(d, (13, 21), (18, 19), 3, TR)
+        capsule(d, (13, 23), (19, 25), 3, TR)
+        d.ellipse([0, 18, 6, 24], fill=HL)
+        d.line([(0, 21), (6, 21)], fill=GS)
+        capsule(d, (7, 19), (4, 14), 3, JK)
+        return finish(img, [])
+    cx, ground = 12, 31
+    if air:
+        ground = 28
+    if brake:   # heel-side slip: the board across the slope, leaning back
+        d.polygon([(1, 29), (22, 27), (23, 29), (2, 31)], fill=SKI)
+        capsule(d, (7, 27), (10, 21), 4, TR)
+        capsule(d, (17, 26), (13, 21), 4, TR)
+        d.polygon([(7, 11), (16, 11), (16, 21), (8, 21)], fill=JK)
+        d.polygon([(8, 19), (16, 19), (16, 21), (8, 21)], fill=JKS)
+        d.line([(8, 14), (15, 14)], fill=WHITE)
+        capsule(d, (7, 12), (2, 17), 3, JK)
+        capsule(d, (16, 12), (21, 16), 3, JK)
+        helmet(d, 11, 4)
+        return finish(img, [])
+    tilt = lean * 1.6
+    foot = -lean * 1.2
+    # Board: tail near the camera, nose up the picture; tilted on its edge.
+    bx = cx + foot
+    d.polygon([(bx - 3 - tilt * .3, ground), (bx + 4 - tilt * .3, ground), (bx + 5 - tilt * .2, ground - 3), (bx + 4 + tilt, ground - 13), (bx - 3 + tilt, ground - 13), (bx - 4 - tilt * .2, ground - 3)], fill=SKI)
+    d.line([(bx - 1 - tilt * .3, ground - 1), (bx + 2 - tilt * .3, ground - 1)], fill=JK)
+    drop = 5 if tuck else (4 if air else 0)
+    hip = (cx + lean * 1.3 - (1 if lean < 0 else 0), 16 + drop)
+    sh = (cx + lean * 2.4, 8 + drop + abs(lean) * .7)
+    if push:    # back foot out of the binding, skating
+        capsule(d, (bx, ground - 8), (hip[0] - 1, hip[1]), 4, TR)
+        capsule(d, (cx + 7, ground - 2), (hip[0] + 2, hip[1]), 4, TR)
+        d.rectangle([cx + 6, ground - 3, cx + 9, ground - 1], fill=DARK)
+    else:
+        knee = 2.5 if lean >= 0 else 1.2
+        capsule(d, (bx - 1, ground - 10), (hip[0] - 1, hip[1]), 3, TR)
+        capsule(d, (bx + 1, ground - 6), (hip[0] + knee, (ground - 6 + hip[1]) / 2 + 1), 4, TR)
+        capsule(d, (hip[0] + knee, (ground - 6 + hip[1]) / 2 + 1), hip, 4, TR)
+        d.line([(hip[0] + knee + 1, (ground - 6 + hip[1]) / 2), (hip[0] + knee + 1, (ground - 6 + hip[1]) / 2 + 2)], fill=TRL)
+        d.rectangle([bx - 2, ground - 7, bx + 2, ground - 5], fill=DARK)
+    # Torso side-on, chest toward the toe edge.
+    d.polygon([(hip[0] - 3, hip[1]), (hip[0] + 3, hip[1]), (sh[0] + 4, sh[1]), (sh[0] - 4, sh[1])], fill=JK)
+    d.polygon([(hip[0] - 3, hip[1]), (hip[0] - 1, hip[1]), (sh[0] - 1, sh[1]), (sh[0] - 4, sh[1])], fill=JKS)
+    d.line([(sh[0], sh[1] + 3), (sh[0] + 3, sh[1] + 3)], fill=WHITE)
+    # Arms balance over nose and tail; one grabs the board in the air.
+    if air:
+        capsule(d, (sh[0] + 3, sh[1] + 1), (bx + 4, ground - 6), 3, JKS)
+        capsule(d, (sh[0] - 3, sh[1] + 1), (sh[0] - 9, sh[1] - 4), 3, JK)
+    else:
+        capsule(d, (sh[0] - 3, sh[1] + 2), (sh[0] - 7, sh[1] + 5 - lean * 1.5), 3, JK)
+        capsule(d, (sh[0] + 3, sh[1] + 2), (sh[0] + 7, sh[1] + 5 + lean * 1.5), 3, JK)
+        d.point([(sh[0] - 8, sh[1] + 6 - lean * 1.5), (sh[0] + 8, sh[1] + 6 + lean * 1.5)], fill=DARK)
+    helmet(d, round(sh[0] + lean * .5), round(sh[1]) - 7, 0)
+    d.line([(round(sh[0] + lean * .5) + 3, round(sh[1]) - 5), (round(sh[0] + lean * .5) + 3, round(sh[1]) - 3)], fill=DARK)
+    return finish(img, [])
+
+
+def turned(side, on_board=False):
+    """A rider turned in the air: side 1 heads right, -1 left, 0 faces us."""
+    img = Image.new("P", (W, H), T)
+    d = ImageDraw.Draw(img)
+    if side:
+        x = [(1, 28), (22, 28), (23, 26), (22, 30), (1, 30)] if side > 0 else [(22, 28), (1, 28), (0, 26), (1, 30), (22, 30)]
+        d.polygon(x, fill=SKI)
+    elif on_board:
+        d.polygon([(9, 31), (14, 31), (13, 18), (10, 18)], fill=SKI)
+    else:
+        d.polygon([(7, 31), (10, 31), (10, 22), (8, 22)], fill=SKI)
+        d.polygon([(13, 31), (16, 31), (15, 22), (13, 22)], fill=SKI)
+    spread = 5 if on_board and side else (2 if side else 3)
+    capsule(d, (12 - spread, 26), (11, 18), 4, TR)
+    capsule(d, (12 + spread, 26), (13, 18), 4, TR)
+    d.polygon([(8, 9), (16, 9), (15, 19), (9, 19)], fill=JK)
+    d.polygon([(9, 17), (15, 17), (15, 19), (9, 19)], fill=JKS)
+    d.line([(12, 10), (12, 17)], fill=WHITE if not side else JKS)
+    capsule(d, (8, 11), (3, 13), 3, JK)
+    capsule(d, (16, 11), (21, 13), 3, JK)
+    helmet(d, 12, 2, side if side else 2)
+    return finish(img, [] if on_board else [((3, 13), (0, 21)), ((21, 13), (23, 21))])
+
+
+def bob(lean=0, tuck=False, brake=False, air=False, fallen=False, push=False):
+    """Two-seat steerable snow bob from behind: hull on two runners, the
+    adult with the brake levers at the back, the child in front."""
+    img = Image.new("P", (W, H), T)
+    d = ImageDraw.Draw(img)
+    if fallen:      # overturned, runners up
+        d.ellipse([0, 20, 23, 31], fill=PUFF)
+        d.polygon([(3, 21), (18, 19), (20, 26), (5, 28)], fill=SKI)
+        d.line([(3, 20), (18, 18)], fill=DARK)
+        d.line([(5, 24), (19, 22)], fill=POLE)
+        d.polygon([(12, 25), (20, 25), (20, 30), (11, 30)], fill=JK)
+        d.ellipse([17, 24, 23, 30], fill=HL)
+        d.ellipse([1, 25, 6, 30], fill=GS)
+        return finish(img, [])
+    ground = 29 if air else 31
+    if push:        # the adult runs behind, hands on the hull
+        d.polygon([(5, 17), (18, 17), (17, 23), (6, 23)], fill=SKI)
+        d.rectangle([6, 23, 7, 24], fill=DARK)
+        d.rectangle([16, 23, 17, 24], fill=DARK)
+        helmet(d, 12, 9)
+        capsule(d, (10, 29), (11, 23), 4, TR)
+        capsule(d, (15, 26), (13, 22), 4, TR)
+        d.rectangle([8, 29, 11, 31], fill=DARK)
+        d.polygon([(8, 14), (16, 14), (15, 23), (9, 23)], fill=JK)
+        d.line([(9, 17), (15, 17)], fill=WHITE)
+        capsule(d, (8, 15), (6, 18), 3, JK)
+        capsule(d, (16, 15), (18, 18), 3, JK)
+        helmet(d, 12, 7)
+        return finish(img, [])
+    t = lean * .9
+    # Runners, hull and its back panel; the hull rolls a little in the turn.
+    d.line([(4, ground), (4, ground - 3)], fill=DARK, width=2)
+    d.line([(19, ground), (19, ground - 3)], fill=DARK, width=2)
+    d.polygon([(4, ground - 2 + t * .4), (19, ground - 2 - t * .4), (21, ground - 9 - t), (2, ground - 9 + t)], fill=SKI)
+    d.polygon([(6, ground - 3), (17, ground - 3), (18, ground - 6 - t * .5), (5, ground - 6 + t * .5)], fill=JKS)
+    d.line([(6, ground - 4), (17, ground - 4)], fill=WHITE)
+    sx = 12 + lean * 1.8
+    sy = ground - (13 if tuck else 17)
+    if not tuck:    # the child's helmet, just beyond the adult's shoulder
+        d.ellipse([sx + 2 - 2, sy - 5, sx + 2 + 4, sy + 1], fill=GS)
+    d.polygon([(8 + lean * .5, ground - 7), (16 + lean * .5, ground - 7), (sx + 5, sy + 1), (sx - 5, sy + 1)], fill=JK)
+    d.line([(sx - 4, sy + 4), (sx + 4, sy + 4)], fill=WHITE)
+    for side in (-1, 1):    # hands on the levers; hauling them up when braking
+        hand = (12 + side * 9, ground - (13 if brake else 9))
+        capsule(d, (sx + side * 5, sy + 2), hand, 3, JK)
+        d.line([hand, (12 + side * 9, ground - 5)], fill=POLE)
+    helmet(d, round(sx) - (0 if tuck else 1), round(sy) - 6)
+    if brake:       # the claws throw snow
+        for x, y in ((0, 30), (1, 28), (2, 31), (23, 30), (22, 28), (21, 31), (1, 26), (22, 26)):
+            d.point([(x, y)], fill=PUFF)
+    return finish(img, [])
+
+
+def make(kind="ski", **kw):
+    if kind == "board":
+        return board(**kw)
+    if kind == "bob":
+        return bob(**kw)
+    if kind == "side":
+        return turned(kw["side"])
+    if kind == "front":
+        return turned(0)
+    if kind == "boardside":
+        return turned(kw["side"], on_board=True)
+    return skier(**kw)
+
+
 def finish(img: Image.Image, poles) -> Image.Image:
     px = img.load()
     body = [[px[x, y] for x in range(W)] for y in range(H)]
@@ -224,7 +430,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=ROOT / "sprites.h")
     ap.add_argument("--preview", type=Path)
     args = ap.parse_args()
-    frames = [skier(**kw) for _, kw in FRAMES]
+    frames = [make(**kw) for _, kw in FRAMES]
     lods = [(24, 32, frames), (12, 16, [downsample(f, 12, 16) for f in frames]),
             (6, 8, [downsample(f, 6, 8) for f in frames])]
     lines = ["/* Generated by scripts/gen_sprites.py -- do not edit. */",
@@ -242,8 +448,9 @@ def main() -> None:
     args.out.write_text("\n".join(lines) + "\n")
     print(f"wrote {args.out} ({len(frames)} frames x 3 LODs)")
     if args.preview:
-        scale = 6
-        sheet = Image.new("RGB", (len(frames) * (W + 2) * scale, (H + 16 + 8 + 6) * scale), (0, 90, 110))
+        scale, cols = 3, 15
+        rows = (len(frames) + cols - 1) // cols
+        sheet = Image.new("RGB", (cols * (W + 2) * scale, rows * (H + 16 + 8 + 6) * scale), (0, 90, 110))
         flat = [c for rgb in PREVIEW_PAL for c in rgb] + [0] * (768 - 3 * len(PREVIEW_PAL))
         y = 0
         for w, h, imgs in lods:
@@ -251,7 +458,7 @@ def main() -> None:
                 im = im.copy()
                 im.putpalette(flat)
                 sheet.paste(im.convert("RGB").resize((w * scale, h * scale), Image.NEAREST),
-                            (i * (W + 2) * scale, y * scale))
+                            (i % cols * (W + 2) * scale, (y + i // cols * (H + 16 + 8 + 6)) * scale))
             y += h + 2
         sheet.save(args.preview)
 

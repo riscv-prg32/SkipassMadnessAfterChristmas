@@ -11,6 +11,12 @@ grep -q -- '--cart-ram-kib 128' "$root/build.sh" || fail "128 KiB cartridge RAM 
 grep -q -- '--multiplayer' "$root/build.sh" || fail "multiplayer enabled in the build"
 grep -q 'pack-bundle' "$root/build.sh" || fail "Store bundle step"
 grep -q '"cartridge_ram_kib":128' "$root/metadata.json" || fail "metadata RAM profile"
+for f in audio_handles audio_mix read_key key_modifiers sd_files saves; do
+  grep -q "$f" "$root/build.sh" || fail "ABI 1.20 feature $f required by the build"
+done
+for f in "$root"/dist/skipass-madness-*.prg32; do   # a console slot holds 128 KiB
+  [ ! -f "$f" ] || [ "$(wc -c < "$f")" -le 131072 ] || fail "$f is larger than a slot"
+done
 
 # Portable ABI: no floating point, no heap, no initialized pointer tables.
 ! grep -nE '\b(float|double|malloc|free)\b' "$root/game.c" || fail "float or heap in game.c"
@@ -42,6 +48,11 @@ rm -f "$tmp_p"
 grep -q 'static void physics_step' "$root/game.c" || fail "physics step"
 grep -q 'Coulomb' "$root/game.c" || fail "snow friction"
 
+# Three rides, five conditions, records and ghosts.
+for word in V_BOARD V_BOB C_SNOW C_ICE C_SUNSET C_NIGHT prg32_save_write prg32_sd_eof prg32_read_key prg32_audio_note_handle; do
+  grep -q "$word" "$root/game.c" || fail "$word"
+done
+
 # Music only on title/attract, win and game over; effects while skiing.
 grep -q 'static void ski_audio' "$root/game.c" || fail "skiing effects"
 grep -q 'static void audio_quiet' "$root/game.c" || fail "music stop in play"
@@ -66,8 +77,21 @@ if command -v cc >/dev/null 2>&1; then
   san="-fsanitize=address,undefined"
   cc -std=c11 -O1 -g -Wall -Wextra -Werror $san -I"$root/tests/host" -o "$tmp/host" "$root/tests/host/host.c" 2>/dev/null ||
     cc -std=c11 -O1 -Wall -Wextra -Werror -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -I"$root/tests/host" -o "$tmp/host" "$root/tests/host/host.c"
-  "$tmp/host" sim | tee "$tmp/sim.txt"
-  [ "$(wc -l < "$tmp/sim.txt")" -eq 6 ] || fail "autopilot did not finish all pistes"
-  "$tmp/host" fuzz 120
+  # Independent runs, side by side; each must pass.
+  jobs=""
+  start() { name=$1; shift; { "$@" > "$tmp/$name.txt" 2>&1 || echo "FAILED" >> "$tmp/$name.txt"; } & jobs="$jobs $!"; }
+  start sim "$tmp/host" sim
+  start phys "$tmp/host" phys
+  start seen "$tmp/host" seen
+  start run env VEH=1 "$tmp/host" run
+  start card env SD=1 VEH=2 COND=1 "$tmp/host" run
+  start fuzz "$tmp/host" fuzz 120
+  start fuzzcard env SD=1 PEERS=1 "$tmp/host" fuzz 120
+  for j in $jobs; do wait "$j"; done
+  for t in sim phys seen run card fuzz fuzzcard; do
+    echo "--- $t"; cat "$tmp/$t.txt"
+    ! grep -q 'FAILED\|runtime error\|ERROR: ' "$tmp/$t.txt" || fail "host $t"
+  done
+  [ "$(wc -l < "$tmp/sim.txt")" -eq 18 ] || fail "autopilot did not finish every piste on every ride"
 fi
 echo "source policy checks passed"

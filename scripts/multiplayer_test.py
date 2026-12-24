@@ -46,7 +46,7 @@ from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parents[1]
 SDK = Path(os.environ.get("PRG32_REPO", HERE.parent / "PRG32")).resolve()
-ROOM = "skipass-madness-roccaraso-v2"
+ROOM = "skipass-madness-roccaraso-v3"
 NVS_OFFSET, NVS_SIZE = 0x9000, 0x6000
 MODES = {0: "TITLE", 2: "COUNT", 3: "PLAY", 4: "CRASH", 5: "WIN", 6: "OVER"}
 sys.path.insert(0, str(HERE / "scripts"))
@@ -204,24 +204,30 @@ class Console:
                 pass
         return reply.decode("latin1")
 
-    def screenshot(self, g_fb: int, png: Path) -> None:
-        reply = self.monitor(f"xp /1xw 0x{g_fb:x}")
-        addr = None
-        for line in reply.splitlines():
-            if ":" in line and line.strip().lower().lstrip("0").startswith(f"{g_fb:x}"):
-                addr = int(line.split(":")[1].split()[0], 16)
-        if addr is None:
-            print(f"console {self.n}: framebuffer pointer not readable")
-            return
-        raw = self.dir / "fb.rgb565"
+    def dump(self, addr: int, size: int) -> bytes:
+        raw = self.dir / "dump.bin"
         raw.unlink(missing_ok=True)
-        self.monitor(f'pmemsave 0x{addr:x} {320 * 240 * 2} "{raw}"')
+        self.monitor(f'pmemsave 0x{addr:x} {size} "{raw}"')
         for _ in range(30):
-            if raw.exists() and raw.stat().st_size == 320 * 240 * 2:
-                break
+            if raw.exists() and raw.stat().st_size == size:
+                return raw.read_bytes()
             time.sleep(0.1)
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb565le", "-s", "320x240",
-                        "-i", str(raw), "-vf", "scale=640:480:flags=neighbor", str(png)], check=False)
+        return b""
+
+    def screenshot(self, symbols: dict[str, int], png: Path) -> None:
+        """The 320x200 game area: 8-bit indices and an RGB565 palette."""
+        pixels = self.dump(symbols["g_game_fb"], 320 * 200)
+        pal = self.dump(symbols["g_palette"], 512)
+        if len(pixels) != 64000 or len(pal) != 512:
+            print(f"console {self.n}: framebuffer not readable")
+            return
+        rgb = []
+        for k in range(0, 512, 2):
+            v = pal[k] | pal[k + 1] << 8
+            rgb.append(bytes(((v >> 11) * 255 // 31, (v >> 5 & 63) * 255 // 63, (v & 31) * 255 // 31)))
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x200",
+                        "-i", "-", "-vf", "scale=640:400:flags=neighbor", str(png)],
+                       input=b"".join(rgb[p] for p in pixels), check=False)
 
     def close(self) -> None:
         try:
@@ -232,13 +238,16 @@ class Console:
             (self.dir / "console.log").write_bytes(bytes(self.log))
 
 
-def g_fb_address(elf: Path) -> int:
+def framebuffer_symbols(elf: Path) -> dict[str, int]:
     nm = shutil.which("riscv32-esp-elf-nm") or "nm"
+    found = {}
     for line in subprocess.check_output([nm, str(elf)], text=True).splitlines():
         p = line.split()
-        if len(p) == 3 and p[2] == "g_fb":
-            return int(p[0], 16)
-    raise SystemExit("g_fb not found")
+        if len(p) == 3 and p[2] in ("g_game_fb", "g_palette"):
+            found[p[2]] = int(p[0], 16)
+    if len(found) != 2:
+        raise SystemExit("framebuffer symbols not found in " + str(elf))
+    return found
 
 
 def main() -> int:
@@ -273,12 +282,17 @@ def main() -> int:
             if not c.wait_for(b"joined " + ROOM.encode(), 30):
                 print(f"console {c.n}: no join line in its log")
         time.sleep(4)
-        g_fb = g_fb_address(args.firmware_dir / "PRG32.elf")
-        consoles[0].screenshot(g_fb, args.out / "title-console1.png")
+        symbols = framebuffer_symbols(args.firmware_dir / "PRG32.elf")
+        consoles[0].screenshot(symbols, args.out / "title-console1.png")
         for c in consoles:
             c.keys("d", args.course, gap=0.35)
             time.sleep(0.4)
-        for c in consoles:
+        for c in consoles:   # piste page
+            c.keys("h")
+        time.sleep(0.8)
+        consoles[1].keys("d")   # the second rider takes the snowboard
+        time.sleep(0.6)
+        for c in consoles:   # ride page
             c.keys("h")
         t0 = time.monotonic()
         shot = False
@@ -295,7 +309,7 @@ def main() -> int:
                     time.sleep(0.1)
             if not shot and el > 4 + args.duration * 0.6:
                 for c in consoles:
-                    c.screenshot(g_fb, args.out / f"run-console{c.n}.png")
+                    c.screenshot(symbols, args.out / f"run-console{c.n}.png")
                 shot = True
     finally:
         stop.set()
@@ -306,9 +320,10 @@ def main() -> int:
     play = [s for s in samples if s["flags"] is not None and s["flags"] & 15 == 3]
     per = {pid: [s for s in play if s["player_id"] == pid] for pid in ids}
     courses = {s["sprite"] & 15 for s in play}
-    checks.append(("both race in PLAY on the same piste", all(per[p] for p in ids) and len(ids) >= 2 and courses == {args.course},
+    racers = [p for p in ids if per[p]]   # another console on the network may sit in the room at its title
+    checks.append(("both race in PLAY on the same piste", len(racers) >= 2 and courses == {args.course},
                    f"PLAY snapshots {[len(per[p]) for p in ids]}, courses {sorted(courses)}"))
-    adv = {p: (v[-1]["y"] - v[0]["y"]) * 20 // 100 if v else 0 for p, v in per.items()}
+    adv = {p: (per[p][-1]["y"] - per[p][0]["y"]) * 20 // 100 for p in racers}
     checks.append(("positions advance down the piste", len(adv) >= 2 and all(m > 30 for m in adv.values()), f"metres {adv}"))
     checks.append(("no server errors", not errors, ", ".join(errors) or "none"))
     report = {"room": ROOM, "samples": len(samples), "players": ids,
